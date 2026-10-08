@@ -1,0 +1,46 @@
+error: labels cannot use keyword names
+  --> $DIR/missing-turbofish-lifetime.rs:15:20
+   |
+LL |     let _ = Struct<'_> {
+   |                    ^^
+   |
+help: use `::<...>` instead of `<...>` to specify lifetime arguments for `Struct`
+   |
+LL |     let _ = Struct::<'_> {
+   |                   ++
+
+error: expected `while`, `for`, `loop` or `{` after a label
+  --> $DIR/missing-turbofish-lifetime.rs:22:22
+   |
+LL |     let _ = Struct<'a> {
+   |                      ^ expected `while`, `for`, `loop` or `{` after a label
+   |
+help: use `::<...>` instead of `<...>` to specify lifetime arguments for `Struct`
+   |
+LL |     let _ = Struct::<'a> {
+   |                   ++
+
+error: expected `while`, `for`, `loop` or `{` after a label
+  --> $DIR/missing-turbofish-lifetime.rs:29:24
+   |
+LL |     let _ = Struct<'abc> {
+   |                        ^ expected `while`, `for`, `loop` or `{` after a label
+   |
+help: use `::<...>` instead of `<...>` to specify lifetime arguments for `Struct`
+   |
+LL |     let _ = Struct::<'abc> {
+   |                   ++
+
+error: labels cannot use keyword names
+  --> $DIR/missing-turbofish-lifetime.rs:38:25
+   |
+LL |     let _ = TupleStruct<'_>("");
+   |                         ^^
+   |
+help: use `::<...>` instead of `<...>` to specify lifetime arguments for `TupleStruct`
+   |
+LL |     let _ = TupleStruct::<'_>("");
+   |                        ++
+
+error: aborting due to 4 previous errors
+
