@@ -297,8 +297,7 @@ fn is_tag_name(name: &str) -> bool {
 fn struct_item(s: &StructItem, attr_gen: &AttrIdGenerator) -> ast::Item {
     let mut attrs = ast::AttrVec::new();
     if s.fields.len() > 1 {
-        let c = Symbol::intern("C");
-        attrs.push(mk_attr_nested_word(attr_gen, ast::AttrStyle::Outer, sym::repr, c, DUMMY_SP));
+        attrs.push(mk_attr_nested_word(attr_gen, ast::AttrStyle::Outer, sym::repr, sym::C, DUMMY_SP));
     }
     let fields: ThinVec<ast::FieldDef> = s
         .fields

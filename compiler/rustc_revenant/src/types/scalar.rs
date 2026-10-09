@@ -142,9 +142,9 @@ pub fn fn_ptr_ty(params: Vec<ast::Ty>, ret: Option<ast::Ty>) -> ast::Ty {
         safety: ast::Safety::Default,
         ext: ast::Extern::Explicit(
             ast::StrLit {
-                symbol: rustc_span::Symbol::intern("C"),
+                symbol: rustc_span::sym::C,
                 suffix: None,
-                symbol_unescaped: rustc_span::Symbol::intern("C"),
+                symbol_unescaped: rustc_span::sym::C,
                 style: ast::StrStyle::Cooked,
                 span: DUMMY_SP,
             },
