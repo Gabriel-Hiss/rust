@@ -379,9 +379,8 @@ pub(crate) fn parse_value_for_stmt(insn: &Insn) -> Value {
 
 
 fn parse_value(insn: &Insn) -> Value {
-    if insn.opcode == "revenant.asm" || insn.text.contains("revenant.asm") {
-        return Value::void(&insn.opcode, &insn.text);
-    }
+    // Opaque asm calls parse like normal calls (keeping the callee) and get
+    // flagged below; dropping them to void loses the name (`_()`).
     let (name, mut rest) = split_result(&insn.text);
     // Drop the opcode word: rest starts with it (`add i32 ...`).
     if let Some(sp) = rest.find([' ', '\t']) {
@@ -414,6 +413,9 @@ fn parse_value(insn: &Insn) -> Value {
         "extractvalue" | "extractelement" => parse_generic(rest, &mut v),
         "insertvalue" | "insertelement" | "shufflevector" => parse_insert(rest, &mut v),
         _ => parse_generic(rest, &mut v),
+    }
+    if insn.text.contains("revenant.asm") {
+        v.opaque = true;
     }
     v
 }
@@ -495,15 +497,18 @@ fn parse_typed_first(rest: &str, v: &mut Value) {
         return;
     }
     // `load <res-ty>, <ptr-ty> <ptr>` or legacy `load <ty>* <ptr>`.
-    let (first_ty, first_op) = parse_typed_operand(&parts[0]);
+    // Modern form: parts[0] is a bare result type (`i32`), not a
+    // `type value` pair — parse it as a type directly. Legacy single-part
+    // form keeps the operand parse.
     if parts.len() == 1 {
+        let (first_ty, first_op) = parse_typed_operand(&parts[0]);
         // Legacy form: operand type is the pointee, result type derived.
         v.op_ty = first_ty.clone();
         v.ty = first_ty;
         v.operands.push(first_op);
         return;
     }
-    v.ty = first_ty;
+    v.ty = ValTy::parse(parts[0].trim());
     for p in &parts[1..] {
         let (ty, op) = parse_typed_operand(p);
         if v.op_ty.raw.is_empty() {
@@ -518,12 +523,11 @@ fn parse_store(rest: &str, v: &mut Value) {
     take_flags(&mut rest, v);
     let parts = split_operands(rest);
     // `store i32 %v, ptr %p` — value first, pointer second.
-    for p in &parts {
+    for (i, p) in parts.iter().enumerate() {
         let (ty, op) = parse_typed_operand(p);
-        if v.op_ty.raw.is_empty() && !matches!(op, Operand::Ssa(_) | Operand::Global(_)) {
-            // Keep going; the pointer operand sets the address type below.
+        if i == 0 {
+            v.op_ty = ty;
         }
-        let _ = ty;
         v.operands.push(op);
     }
 }

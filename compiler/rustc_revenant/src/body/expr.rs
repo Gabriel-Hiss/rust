@@ -31,6 +31,9 @@ pub(crate) struct Names {
     pub(crate) params: Vec<String>,
     /// local (alloca) name -> emitted ident.
     pub(crate) locals: FxHashMap<String, String>,
+    /// alloca name -> source ident it aliases (`store <src>, <alloca>` with
+    /// only loads otherwise; set by the flow pass before lowering).
+    pub(crate) aliases: FxHashMap<String, String>,
     taken: FxHashSet<String>,
 }
 
@@ -40,6 +43,7 @@ impl Names {
             ssa: FxHashMap::default(),
             params: Vec::new(),
             locals: FxHashMap::default(),
+            aliases: FxHashMap::default(),
             taken: FxHashSet::default(),
         };
         for (i, p) in func.params.iter().enumerate() {
@@ -61,6 +65,29 @@ impl Names {
             n.params.push(fresh);
         }
         for l in &func.locals {
+            // When the alloca's DI name matches a parameter's name, the slot
+            // is the-debug-info spelling of that parameter (`%self` local
+            // with DI name `p` for param `%p`): map the alloca SSA name to
+            // the existing parameter ident, no duplicate local.
+            if let Some(di) = l.di_name.as_deref() {
+                // Compare raw DI names (not sanitized idents): params lower
+                // as `a1`/`a2` when nameless, so sanitized comparison misses
+                // (`p` vs `a1`). Raw match on `p`/`a`/`this` is exact.
+                let mut matched: Option<String> = None;
+                for (i, p) in func.params.iter().enumerate() {
+                    let raw_matches = p.di_name.as_deref() == Some(di)
+                        || p.name.as_deref() == Some(di);
+                    if raw_matches {
+                        matched = n.params.get(i).cloned();
+                        break;
+                    }
+                }
+                if let Some(param_ident) = matched {
+                    n.ssa.insert(l.name.clone(), param_ident.clone());
+                    n.aliases.insert(l.name.clone(), param_ident);
+                    continue;
+                }
+            }
             let base = l
                 .di_name
                 .as_deref()
@@ -121,6 +148,45 @@ impl Names {
 
     pub(crate) fn param(&self, idx: usize) -> Option<&str> {
         self.params.get(idx).map(String::as_str)
+    }
+
+    /// Record that alloca `%dst` is just a spill of `src`: resolve `%dst`
+    /// (and its local ident, when present) to the source's emitted ident.
+    /// Only SSA/positional sources become aliases; anything else keeps the
+    /// alloca real.
+    pub(crate) fn alias(
+        &mut self,
+        dst: &str,
+        src: &crate::body::values::Operand,
+        values: &Values,
+    ) {
+        let _ = values;
+        let src_ident = match src {
+            crate::body::values::Operand::Ssa(n) => {
+                if let Some(s) = self.ssa.get(n) {
+                    s.clone()
+                } else if let Ok(idx) = n.parse::<usize>() {
+                    if let Some(p) = self.param(idx).map(str::to_string) {
+                        p
+                    } else {
+                        return;
+                    }
+                } else {
+                    self.ssa(n)
+                }
+            }
+            _ => return,
+        };
+        self.aliases.insert(dst.to_string(), src_ident.clone());
+        self.ssa.insert(dst.to_string(), src_ident.clone());
+        if let Some(local) = self.locals.get(dst).cloned() {
+            self.ssa.insert(local, src_ident);
+        }
+    }
+
+    /// True when the alloca was aliased away (no storage to emit).
+    pub(crate) fn aliased(&self, alloca: &str) -> bool {
+        self.aliases.contains_key(alloca)
     }
 }
 
@@ -202,6 +268,7 @@ impl<'a> ExprCx<'a> {
                 ssa: FxHashMap::default(),
                 params: Vec::new(),
                 locals: FxHashMap::default(),
+                aliases: FxHashMap::default(),
                 taken: FxHashSet::default(),
             },
             types,
@@ -308,6 +375,15 @@ impl<'a> ExprCx<'a> {
             if let Some(p) = self.names.param(idx).map(str::to_string) {
                 return self.path(&p);
             }
+        }
+        // Alloca-backed locals (and their aliases) resolve to the local
+        // ident before any fresh SSA naming: `%buf` reads `buf`, never
+        // a `v_buf` temporary.
+        if let Some(alias) = self.names.aliases.get(name).cloned() {
+            return self.path(&alias);
+        }
+        if let Some(local) = self.names.locals.get(name).cloned() {
+            return self.path(&local);
         }
         let ident = self.names.ssa(name);
         if self.active.contains(name) {
@@ -429,7 +505,9 @@ impl<'a> ExprCx<'a> {
             "add" | "sub" | "mul" => {
                 if let Some(method) = wrapping_method(&op, &v.op_ty) {
                     let l = self.operand(&a, &v.op_ty);
+                    let l = self.coerce_ir_int(l, &v.op_ty);
                     let r = self.operand(&b, &v.op_ty);
+                    let r = self.coerce_ir_int(r, &v.op_ty);
                     return self.method_call(l, &method, vec![r]);
                 }
                 self.plain_bin(&op, a, b, v)
@@ -594,31 +672,141 @@ impl<'a> ExprCx<'a> {
         if ops.is_empty() {
             return self.zero_expr(&v.ty);
         }
+        // Alloca-backed sources (locals the name table maps) read the slot
+        // directly, never `*slot`.
+        if let Operand::Ssa(src) = &ops[0] {
+            if self.names.locals.contains_key(src) || self.names.aliased(src) {
+                let name = src.clone();
+                return self.ssa_ref(&name);
+            }
+        }
         let ptr = self.operand(&ops[0].clone(), &ValTy::parse("ptr"));
+        // The IR's opaque pointer may be a field address or an integer
+        // absolute VA. Cast it to the load's result type before dereferencing.
+        let ptr = dummy_expr_kind(ast::ExprKind::Cast(
+            ptr,
+            Box::new(self.ptr_to(&v.ty, false)),
+        ));
         let deref = dummy_expr_kind(ast::ExprKind::Unary(ast::UnOp::Deref, ptr));
         self.wrap_unsafe_expr(deref, v)
     }
 
     pub(crate) fn call_expr(&mut self, v: &Value) -> Box<ast::Expr> {
-        let args: Vec<Box<ast::Expr>> =
-            v.operands.iter().map(|o| self.operand(o, &ValTy::default())).collect();
         let callee = v.callee.clone().unwrap_or_default();
         if v.callee_indirect {
+            let arg_ty = self.scalar_ty(&v.op_ty);
+            let args: Vec<Box<ast::Expr>> = v
+                .operands
+                .iter()
+                .map(|op| {
+                    let arg = self.operand(op, &v.op_ty);
+                    if v.op_ty.is_ptr {
+                        dummy_expr_kind(ast::ExprKind::Cast(arg, Box::new(arg_ty.clone())))
+                    } else {
+                        arg
+                    }
+                })
+                .collect();
+            let fn_ty = self.indirect_fn_ty(v, &arg_ty);
             let ptr = self.ssa_ref(&callee);
-            let call =
-                dummy_expr_kind(ast::ExprKind::Call(ptr, args.into_iter().collect()));
+            let callee = self.transmute_fn_ptr(ptr, fn_ty);
+            let call = dummy_expr_kind(ast::ExprKind::Call(callee, args.into_iter().collect()));
             return self.wrap_unsafe_expr(call, v);
         }
+        let args: Vec<Box<ast::Expr>> =
+            v.operands.iter().map(|o| self.operand(o, &ValTy::default())).collect();
         let name = sanitize_owned(&callee);
-        if callee.starts_with("llvm.") {
+        if callee.starts_with("llvm.") && !v.opaque {
             return self.intrinsic(&callee, args, v);
         }
+        // Opaque asm calls (`revenant.asm.*`) lower to their sanitized
+        // extern name (`revenant_asm_pause`), never `_()`: the callee is
+        // preserved by the parser now.
+        let name = if name.is_empty() || name == "_" { "revenant_asm_op".to_string() } else { name };
         let f = self.path(&name);
         let call = dummy_expr_kind(ast::ExprKind::Call(f, args.into_iter().collect()));
-        if self.externs.contains(&name) {
+        if v.opaque || self.externs.contains(&name) {
             return self.wrap_unsafe_expr(call, v);
         }
         call
+    }
+    fn indirect_fn_ty(&mut self, v: &Value, arg_ty: &ast::Ty) -> ast::Ty {
+        let inputs: ThinVec<ast::Param> = v
+            .operands
+            .iter()
+            .map(|_| ast::Param {
+                attrs: ast::AttrVec::new(),
+                ty: Box::new(arg_ty.clone()),
+                pat: Box::new(ast::Pat {
+                    id: DUMMY_NODE_ID,
+                    kind: ast::PatKind::Wild,
+                    span: DUMMY_SP,
+                }),
+                id: DUMMY_NODE_ID,
+                span: DUMMY_SP,
+                is_placeholder: false,
+            })
+            .collect();
+        let output = if v.ty.is_void {
+            ast::FnRetTy::Default(DUMMY_SP)
+        } else {
+            ast::FnRetTy::Ty(Box::new(self.scalar_ty(&v.ty)))
+        };
+        let abi = ast::Extern::Explicit(
+            ast::StrLit {
+                symbol: sym::C,
+                suffix: None,
+                symbol_unescaped: sym::C,
+                style: ast::StrStyle::Cooked,
+                span: DUMMY_SP,
+            },
+            DUMMY_SP,
+        );
+        ast::Ty {
+            id: DUMMY_NODE_ID,
+            kind: ast::TyKind::FnPtr(Box::new(ast::FnPtrTy {
+                safety: ast::Safety::Unsafe(DUMMY_SP),
+                ext: abi,
+                generic_params: ThinVec::new(),
+                decl: Box::new(ast::FnDecl { inputs, output }),
+                decl_span: DUMMY_SP,
+            })),
+            span: DUMMY_SP,
+        }
+    }
+
+    /// Convert an opaque data pointer to the function type inferred from its
+    /// indirect call site.
+    fn transmute_fn_ptr(&self, ptr: Box<ast::Expr>, fn_ty: ast::Ty) -> Box<ast::Expr> {
+        let segments: ThinVec<ast::PathSegment> = ["std", "mem", "transmute"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut segment = ast::PathSegment::from_ident(self.ident(name));
+                if i == 2 {
+                    let infer = ast::Ty {
+                        id: DUMMY_NODE_ID,
+                        kind: ast::TyKind::Infer,
+                        span: DUMMY_SP,
+                    };
+                    let args: ThinVec<ast::AngleBracketedArg> = [
+                        ast::AngleBracketedArg::Arg(ast::GenericArg::Type(Box::new(infer))),
+                        ast::AngleBracketedArg::Arg(ast::GenericArg::Type(Box::new(fn_ty.clone()))),
+                    ]
+                    .into_iter()
+                    .collect();
+                    segment.args = Some(Box::new(ast::GenericArgs::AngleBracketed(
+                        ast::AngleBracketedArgs { span: DUMMY_SP, args },
+                    )));
+                }
+                segment
+            })
+            .collect();
+        let callee = dummy_expr_kind(ast::ExprKind::Path(
+            None,
+            ast::Path { span: DUMMY_SP, segments },
+        ));
+        dummy_expr_kind(ast::ExprKind::Call(callee, [ptr].into_iter().collect()))
     }
 
     fn intrinsic(&mut self, name: &str, args: Vec<Box<ast::Expr>>, v: &Value) -> Box<ast::Expr> {
@@ -807,6 +995,29 @@ impl<'a> ExprCx<'a> {
         self.named_ty(name)
     }
 
+    fn coerce_ir_int(&mut self, e: Box<ast::Expr>, ty: &ValTy) -> Box<ast::Expr> {
+        if ty.int_bits.is_some() && !ty.is_bool {
+            let target = self.scalar_ty(ty);
+            dummy_expr_kind(ast::ExprKind::Cast(e, Box::new(target)))
+        } else {
+            e
+        }
+    }
+
+    /// `*const T` / `*mut T` for the loaded value type (used when an
+    /// integer/global address needs a pointer cast before dereference).
+    fn ptr_to(&mut self, ty: &ValTy, mutable: bool) -> ast::Ty {
+        let inner = self.scalar_ty(ty);
+        ast::Ty {
+            id: DUMMY_NODE_ID,
+            kind: ast::TyKind::Ptr(
+                Box::new(inner),
+                if mutable { ast::Mutability::Mut } else { ast::Mutability::Not },
+            ),
+            span: DUMMY_SP,
+        }
+    }
+
     fn named_ty(&mut self, name: &str) -> ast::Ty {
         ast::Ty {
             id: DUMMY_NODE_ID,
@@ -901,7 +1112,9 @@ impl<'a> ExprCx<'a> {
         }
     }
 
-    /// `*p = v;` statement for a parsed store.
+    /// `*p = v;` statement for a parsed store. Alloca-backed destinations
+    /// (locals the name table maps) lower to direct assignment (`slot = v`),
+    /// never `*slot`.
     pub(crate) fn store_stmt(&mut self, v: &Value) -> ast::Stmt {
         let ops = v.operands.clone();
         if ops.len() < 2 {
@@ -909,7 +1122,16 @@ impl<'a> ExprCx<'a> {
         }
         // `store <val>, <ptr>`: value first, pointer second.
         let val = self.operand(&ops[0].clone(), &v.op_ty);
+        if let Operand::Ssa(dst) = &ops[1] {
+            if self.names.locals.contains_key(dst) || self.names.aliased(dst) {
+                let slot = self.ssa_ref(dst);
+                let assign = dummy_expr_kind(ast::ExprKind::Assign(slot, val, DUMMY_SP));
+                return dummy_stmt(ast::StmtKind::Semi(assign));
+            }
+        }
         let ptr = self.operand(&ops[1].clone(), &ValTy::parse("ptr"));
+        let ptr =
+            dummy_expr_kind(ast::ExprKind::Cast(ptr, Box::new(self.ptr_to(&v.op_ty, true))));
         let deref = dummy_expr_kind(ast::ExprKind::Unary(ast::UnOp::Deref, ptr));
         let assign = dummy_expr_kind(ast::ExprKind::Assign(deref, val, DUMMY_SP));
         let block = dummy_block(vec![dummy_stmt(ast::StmtKind::Semi(assign))]);
