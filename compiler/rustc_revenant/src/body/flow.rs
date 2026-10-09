@@ -123,6 +123,46 @@ impl<'a> FlowCx<'a> {
             };
             stmts.push(self.let_mut(&ident, ty, zero));
         }
+        // SSA values used across basic blocks may be defined inside a
+        // structured branch. Declare their bindings in the function scope so
+        // the assignment remains visible after that branch.
+        let ssa_names: Vec<String> = self
+            .expr
+            .values
+            .per_block
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        for name in ssa_names {
+            if !self.multi_use.contains(&name)
+                || self.expr.names.locals.contains_key(&name)
+                || self.expr.names.aliases.contains_key(&name)
+            {
+                continue;
+            }
+            let ident = self.resolve_ssa(&name);
+            let (value_opcode, value_ty) = self
+                .expr
+                .values
+                .lookup(&name)
+                .map(|value| (value.opcode.clone(), value.ty.clone()))
+                .unwrap_or_default();
+            let scalar = matches!(value_opcode.as_str(), "call" | "invoke")
+                && (value_ty.is_ptr
+                    || value_ty.is_float
+                    || value_ty.is_bool
+                    || value_ty.int_bits.is_some());
+            let declaration = if scalar {
+                let ty = self.expr.scalar_ty(&value_ty);
+                let zero = self.zero_for_val_ty(&value_ty);
+                self.let_mut(&ident, ty, zero)
+            } else {
+                self.let_mut_decl(&ident)
+            };
+            stmts.push(declaration);
+        }
+
         // Params that look like escaping allocas are already bindings; nothing
         // to emit for them.
         let n = self.func.blocks.len();
@@ -328,6 +368,7 @@ impl<'a> FlowCx<'a> {
             targets = term.succs.clone();
         }
         let mut arms: Vec<ast::Arm> = Vec::new();
+        let mut has_wildcard = false;
         // `switch` cases come from the terminator; map successor -> literals.
         let mut lits_by_succ: FxHashMap<usize, Vec<String>> = FxHashMap::default();
         for (lit, succ) in &term.cases {
@@ -348,6 +389,7 @@ impl<'a> FlowCx<'a> {
             // loop (emit-rust does the same) — handled by flagging here and
             // wrapping after.
             let pat = if is_default || lits.is_empty() {
+                has_wildcard = true;
                 self.wild_pat()
             } else {
                 self.int_pat_list(&lits)
@@ -362,13 +404,18 @@ impl<'a> FlowCx<'a> {
                     self.emit_block_body(d, &mut body_s, None);
                     self.emitted.insert(d);
                     let pat = self.wild_pat();
+                    has_wildcard = true;
                     arms.push(self.arm(pat, body_s));
                 }
             } else {
                 // No default: still needs `_ => unreachable!()` to typecheck
                 // in tail position (mirrors emit-rust).
                 arms.push(self.unreachable_arm());
+                has_wildcard = true;
             }
+        }
+        if !has_wildcard {
+            arms.push(self.unreachable_arm());
         }
         let needs_wrap = arms.iter().any(|a| arm_has_break(&a));
         let mat = dummy_expr_kind(ast::ExprKind::Match(
@@ -545,10 +592,14 @@ impl<'a> FlowCx<'a> {
                     let ident = self.resolve_ssa(&vname);
                     let e = self.expr.value_expr(&v);
                     let e = self.expr.wrap_unsafe_expr(e, &v);
-                    // `let` type comes from the parsed result type via a
-                    // scalar shim (the types module owns full lowering; keep
-                    // idents unannotated when the type is unclear).
-                    out.push(self.let_bind(&ident, e));
+                    // Cross-block values are declared at function scope and
+                    // assigned at their definition site.
+                    let stmt = if self.multi_use.contains(name) {
+                        self.assign(&ident, e)
+                    } else {
+                        self.let_bind(&ident, e)
+                    };
+                    out.push(stmt);
                     self.expr.defined.insert(name.clone());
                 }
             }
@@ -868,6 +919,25 @@ impl<'a> FlowCx<'a> {
             attrs: ast::AttrVec::new(),
             tokens: None,
         })))
+    }
+
+    fn let_mut_decl(&mut self, name: &str) -> ast::Stmt {
+        dummy_stmt(ast::StmtKind::Let(Box::new(ast::Local {
+            id: DUMMY_NODE_ID,
+            super_: None,
+            pat: self.ident_pat_mut(name),
+            ty: None,
+            kind: ast::LocalKind::Decl,
+            span: DUMMY_SP,
+            colon_sp: None,
+            attrs: ast::AttrVec::new(),
+            tokens: None,
+        })))
+    }
+
+    fn assign(&mut self, name: &str, value: Box<ast::Expr>) -> ast::Stmt {
+        let lhs = self.expr.path_expr(&[name]);
+        semi(dummy_expr_kind(ast::ExprKind::Assign(lhs, value, DUMMY_SP)))
     }
 
     fn ident_pat(&mut self, name: &str) -> Box<ast::Pat> {
@@ -1191,6 +1261,22 @@ impl<'a> FlowCx<'a> {
         self.loop_labels.iter().rev().flatten().next().map(|l| ast::Label {
             ident: Ident::new(Symbol::intern(l), DUMMY_SP),
         })
+    }
+
+    fn zero_for_val_ty(&mut self, ty: &ValTy) -> Box<ast::Expr> {
+        if ty.is_ptr {
+            return dummy_expr_kind(ast::ExprKind::Call(
+                self.expr.path_expr(&["std", "ptr", "null_mut"]),
+                ThinVec::new(),
+            ));
+        }
+        if ty.is_float {
+            return self.expr.float_lit_pub("0.0");
+        }
+        if ty.is_bool {
+            return self.expr.bool_lit_pub(false);
+        }
+        self.expr.int_lit_pub("0")
     }
 
     fn zero_for_local(&mut self, ty: &crate::ir::Ty) -> Box<ast::Expr> {
