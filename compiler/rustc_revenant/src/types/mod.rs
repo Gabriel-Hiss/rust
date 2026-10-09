@@ -289,9 +289,14 @@ impl TypeBuilder for Types {
         // foreign function declarations, keyed by their import library.
         let mut items = Vec::new();
         let mut imports = std::collections::BTreeMap::<String, Vec<(String, String)>>::new();
+        let mut functions = Vec::new();
         for g in &module.globals {
             if let Some((library, symbol)) = api_import(&g.name) {
                 imports.entry(library).or_default().push((g.name.clone(), symbol));
+                continue;
+            }
+            if let Some(symbol) = function_global(&g.name) {
+                functions.push((g.name.clone(), symbol));
                 continue;
             }
             if g.is_decl {
@@ -303,6 +308,9 @@ impl TypeBuilder for Types {
         }
         for (library, functions) in imports {
             items.push(import_block(&library, &functions, &self.attr_gen));
+        }
+        if !functions.is_empty() {
+            items.push(extern_block(&functions, &self.attr_gen));
         }
         let cx = self.cx.take().unwrap_or_else(LayoutCx::new);
         // Snapshot enum shapes before `finish` consumes the collector:
@@ -357,6 +365,11 @@ fn api_import(name: &str) -> Option<(String, String)> {
     }
     Some((format!("api-{}", dll.replace('_', "-")), symbol.to_string()))
 }
+fn function_global(name: &str) -> Option<String> {
+    let symbol = name.strip_prefix("f_")?;
+    (!symbol.is_empty() && !symbol.starts_with("sub_")).then(|| symbol.to_string())
+}
+
 
 fn import_block(
     library: &str,
@@ -399,6 +412,32 @@ fn import_block(
     );
     ast::Item {
         attrs: ast::AttrVec::from_iter([link]),
+        id: DUMMY_NODE_ID,
+        span: DUMMY_SP,
+        vis: ast::Visibility { span: DUMMY_SP, kind: ast::VisibilityKind::Public },
+        kind: ast::ItemKind::ForeignMod(ast::ForeignMod {
+            extern_span: DUMMY_SP,
+            safety: ast::Safety::Unsafe(DUMMY_SP),
+            abi: Some(ast::StrLit {
+                symbol: sym::C,
+                suffix: None,
+                symbol_unescaped: sym::C,
+                style: ast::StrStyle::Cooked,
+                span: DUMMY_SP,
+            }),
+            items: functions,
+        }),
+        tokens: None,
+    }
+}
+
+fn extern_block(functions: &[(String, String)], attr_gen: &AttrIdGenerator) -> ast::Item {
+    let functions = functions
+        .iter()
+        .map(|(name, symbol)| import_function(name, symbol, attr_gen))
+        .collect();
+    ast::Item {
+        attrs: ast::AttrVec::new(),
         id: DUMMY_NODE_ID,
         span: DUMMY_SP,
         vis: ast::Visibility { span: DUMMY_SP, kind: ast::VisibilityKind::Public },
@@ -472,7 +511,7 @@ fn string_global(ty: &Ty, init: &str) -> Option<String> {
     }
     let n = *n;
     // Initializer prints as `[N x i8] c"...\00"` or `c"..."`.
-    let s = init.rfind("c\"")?;
+    let s = init.find("c\"")?;
     let body = &init[s + 2..];
     let end = body.rfind('"')?;
     let mut out = String::new();
