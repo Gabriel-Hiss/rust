@@ -1,0 +1,17 @@
+[package]
+name = "rustc_revenant"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+libc = "0.2.73"
+rustc-demangle = "0.1.28"
+rustc_ast = { path = "../rustc_ast" }
+rustc_ast_pretty = { path = "../rustc_ast_pretty" }
+rustc_data_structures = { path = "../rustc_data_structures" }
+rustc_llvm = { path = "../rustc_llvm" }
+rustc_session = { path = "../rustc_session" }
+rustc_span = { path = "../rustc_span" }
+thin-vec = "0.2.21"
+tracing = { version = "0.1.35" }
+# tidy-alphabetical-end

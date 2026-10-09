@@ -263,6 +263,12 @@ pub fn compiler_entrypoint(at_args: &[String], callbacks: &mut (dyn Callbacks + 
             sess.dcx().fatal("no input filename given"); // this is fatal
         }
 
+        // `-Z revenant-decompile=<file.ll>`: parse the contract IR with rustc's
+        if let Some(ll_path) = &sess.opts.unstable_opts.revenant_decompile {
+            rustc_revenant::driver::run(sess, ll_path);
+            return;
+        }
+
         if !sess.opts.unstable_opts.ls.is_empty() {
             list_metadata(sess, &*codegen_backend.metadata_loader());
             return;

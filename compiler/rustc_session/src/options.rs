@@ -2836,6 +2836,9 @@ written to standard error output)"),
     retpoline_external_thunk: bool = (false, parse_bool, [TRACKED] { TARGET_MODIFIER: RetpolineExternalThunk },
         "enables retpoline-external-thunk, retpoline-indirect-branches and retpoline-indirect-calls \
         target features (default: no)"),
+    revenant_decompile: Option<PathBuf> = (None, parse_opt_pathbuf, [UNTRACKED],
+        "decompile a Revenant contract LLVM IR module to Rust source and print it, \
+        without compiling a crate (Revenant frontend, internal)"),
     #[rustc_lint_opt_deny_field_access("use `Session::sanitizers()` instead of this field")]
     sanitizer: SanitizerSet = (SanitizerSet::empty(), parse_sanitizers, [TRACKED] { TARGET_MODIFIER: Sanitizer },
         "use a sanitizer"),

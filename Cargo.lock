@@ -3981,6 +3981,7 @@ dependencies = [
  "rustc_parse",
  "rustc_public",
  "rustc_resolve",
+ "rustc_revenant",
  "rustc_session",
  "rustc_span",
  "rustc_structures",
@@ -4768,6 +4769,22 @@ dependencies = [
  "rustc_span",
  "rustc_structures",
  "smallvec",
+ "thin-vec",
+ "tracing",
+]
+
+[[package]]
+name = "rustc_revenant"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "rustc-demangle",
+ "rustc_ast",
+ "rustc_ast_pretty",
+ "rustc_data_structures",
+ "rustc_llvm",
+ "rustc_session",
+ "rustc_span",
  "thin-vec",
  "tracing",
 ]
