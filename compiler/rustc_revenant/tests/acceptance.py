@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run every top-level contract .ll module through rustc's Revenant frontend."""
+"""Run every contract .ll module through rustc's Revenant frontend."""
 
 from __future__ import annotations
 
@@ -11,8 +11,9 @@ import tempfile
 from pathlib import Path
 
 
-def run_module(rustc: Path, module: Path) -> tuple[bool, bool, str]:
-    crate_name = "revenant_" + re.sub(r"[^A-Za-z0-9_]", "_", module.stem)
+def run_module(rustc: Path, module: Path, fixtures: Path) -> tuple[bool, bool, str]:
+    relative = module.relative_to(fixtures).with_suffix("")
+    crate_name = "revenant_" + re.sub(r"[^A-Za-z0-9_]", "_", "_".join(relative.parts))
     with tempfile.TemporaryDirectory(prefix="revenant-accept-") as temp_dir:
         temp = Path(temp_dir)
         source = temp / f"{crate_name}.rs"
@@ -57,19 +58,19 @@ def run_module(rustc: Path, module: Path) -> tuple[bool, bool, str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rustc", required=True, type=Path, help="stage-1 rustc executable")
-    parser.add_argument("--fixtures", required=True, type=Path, help="directory containing valid contract .ll files")
+    parser.add_argument("--fixtures", required=True, type=Path, help="directory containing contract .ll modules")
     args = parser.parse_args()
 
-    modules = sorted(args.fixtures.glob("*.ll"))
+    modules = sorted(args.fixtures.rglob("*.ll"))
     if not modules:
-        parser.error(f"no top-level .ll modules found in {args.fixtures}")
+        parser.error(f"no .ll modules found in {args.fixtures}")
     if not args.rustc.is_file():
         parser.error(f"rustc executable not found: {args.rustc}")
 
     results: list[tuple[str, bool, bool, str]] = []
     for module in modules:
-        decompiled, compiled, diagnostics = run_module(args.rustc, module)
-        results.append((module.name, decompiled, compiled, diagnostics))
+        decompiled, compiled, diagnostics = run_module(args.rustc, module, args.fixtures)
+        results.append((module.relative_to(args.fixtures).as_posix(), decompiled, compiled, diagnostics))
 
     print(f"{'module':<24} {'decompile':<12} compile")
     print(f"{'-' * 24} {'-' * 12} {'-' * 8}")
