@@ -246,6 +246,11 @@ impl TypeBuilder for Types {
         self.ty_in(ty, di)
     }
 
+    fn enum_ctor(&self, item: &str, disc: i128) -> Option<(String, String)> {
+        let shape = self.enums().iter().find(|e| e.type_name() == item)?;
+        enum_ctor(shape, disc)
+    }
+
     fn preamble_items(&mut self, module: &Module) -> Vec<ast::Item> {
         // Pre-register every named composite so later references resolve,
         // then lower each collected composite through the collector.
