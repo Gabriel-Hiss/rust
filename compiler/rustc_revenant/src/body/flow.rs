@@ -662,10 +662,25 @@ impl<'a> FlowCx<'a> {
         }
         match &v.operands[1] {
             crate::body::values::Operand::Ssa(dst) => {
-                // `%fpN` GEP results lower to `v_fpN` idents; anything the
-                // name table maps to a `v_fp` local is a frame slot.
-                self.expr.names.ssa.get(dst).is_some_and(|s| s.starts_with("v_fp"))
-                    || dst.starts_with("fp")
+                // `%fpN` GEP results, their `ptrtoint`/`inttoptr` aliases
+                // (`%8`, `%9`, `%d`), and anything the name table already
+                // mapped to a `v_fp` ident for them.
+                if dst.starts_with("fp") {
+                    return true;
+                }
+                if let Some(s) = self.expr.names.ssa.get(dst) {
+                    if s.starts_with("v_fp") {
+                        return true;
+                    }
+                }
+                // `inttoptr` aliases of address math (the else-arm
+                // `%8 = inttoptr %d` shape): unrepresentable addresses.
+                if let Some(def) = self.expr.values.lookup(dst) {
+                    if def.opcode == "inttoptr" {
+                        return true;
+                    }
+                }
+                false
             }
             _ => false,
         }
