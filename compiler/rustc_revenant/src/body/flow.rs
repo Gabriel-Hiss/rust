@@ -165,7 +165,9 @@ impl<'a> FlowCx<'a> {
     fn header_region(&self, bi: usize) -> Option<Region> {
         let block = self.func.blocks.get(bi)?;
         let last = block.insns.last()?;
-        last.region.clone()
+        let region = last.region.clone()?;
+        matches!(region.kind.as_str(), "if" | "while" | "dowhile" | "for" | "switch")
+            .then_some(region)
     }
 
     fn emit_region(&mut self, bi: usize, region: &Region, out: &mut Vec<ast::Stmt>) {
@@ -521,12 +523,11 @@ impl<'a> FlowCx<'a> {
                 ))));
             }
             "br" if term.cond.is_none() && term.succs.len() == 1 => {
-                // Unconditional jump: elided when it falls through; otherwise
-                // it targets a later block the main loop reaches, so elide as
-                // well (layout order covers it). Back-edges only appear inside
-                // region loops; a stray one becomes `continue`.
+                // Unconditional jumps to later blocks fall through in layout
+                // order. Back-edges use `continue` only inside a recovered
+                // loop; malformed input must still yield compilable Rust.
                 let dst = term.succs[0];
-                if dst < bi {
+                if dst < bi && !self.loop_labels.is_empty() {
                     out.push(dummy_stmt(ast::StmtKind::Semi(dummy_expr_kind(
                         ast::ExprKind::Continue(self.continue_label()),
                     ))));
