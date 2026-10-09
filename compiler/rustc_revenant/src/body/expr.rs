@@ -394,6 +394,13 @@ impl<'a> ExprCx<'a> {
         if let Some(local) = self.names.locals.get(name).cloned() {
             return self.path(&local);
         }
+        // A minted ident means the flow pass bound (or will bind) this
+        // value with `let`: reference it, never inline a rebuilt copy
+        // that mints lookalike names (`v_fp36_to_i64` vs `tmp_8`).
+        if self.names.ssa.contains_key(name) {
+            let ident = self.names.ssa.get(name).cloned().unwrap();
+            return self.path(&ident);
+        }
         let ident = self.names.ssa(name);
         if self.active.contains(name) {
             return self.path(&ident);
@@ -413,7 +420,6 @@ impl<'a> ExprCx<'a> {
         }
         self.path(&ident)
     }
-
     fn null_expr(&mut self, want_ty: &ValTy) -> Box<ast::Expr> {
         if want_ty.is_ptr {
             return dummy_expr_kind(ast::ExprKind::Call(
@@ -649,6 +655,9 @@ impl<'a> ExprCx<'a> {
         if ops.is_empty() {
             return self.zero_expr(&v.ty);
         }
+        // `ptrtoint`/`bitcast` of a GEP/param lowers inline as an operand
+        // (`v_fp36 as u64`): the flow pass binds only multi-use values, and
+        // single-use casts must read their source ident directly.
         let inner = self.operand(&ops[0].clone(), &v.op_ty);
         let ty = self.scalar_ty(&v.ty);
         dummy_expr_kind(ast::ExprKind::Cast(inner, Box::new(ty)))
