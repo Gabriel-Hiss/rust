@@ -66,15 +66,15 @@ pub struct LayoutCx {
     enums: Vec<EnumShape>,
 }
 
-/// An enum recovered from a DI composite: either a niche-filled
-/// `Option`-like shape or a discriminant-tagged `Result`-like shape.
 #[derive(Clone, Debug)]
 pub enum EnumShape {
     /// `Option`-like: `Some(payload)` plus a niche `None` whose bit pattern
     /// is listed for documentation.
     NicheOption { name: String, payload: Box<ast::Ty>, niche: String },
-    /// `Result`-like: explicit tag values with payload types.
-    Tagged { name: String, variants: Vec<(String, Option<ast::Ty>, Option<i128>)> },
+    /// `Result`-like: explicit tag values with payload types, plus the
+    /// integer repr for the tag (`u8`/`u32`/`u64`; required by E0732 when
+    /// variants carry fields and discriminants).
+    Tagged { name: String, variants: Vec<(String, Option<ast::Ty>, Option<i128>)>, repr: String },
 }
 
 impl EnumShape {
@@ -229,17 +229,23 @@ fn detect_enum_shape(
         let width = ty_bits(&members[0].ty);
         if width == 8 || width == 32 || width == 64 {
             let payload = lowered[1].clone();
+            let repr = match width {
+                8 => "u8",
+                32 => "u32",
+                _ => "u64",
+            }
+            .to_string();
             return Some(EnumShape::Tagged {
                 name: item,
                 variants: vec![
                     ("Ok".to_string(), Some(payload), Some(0)),
                     ("Err".to_string(), None, Some(1)),
                 ],
+                repr,
             });
         }
     }
     // Enumerator check: an enum composite with no data members but a name
-    // carrying variants (e.g. `Result<i64, i64>` from the reference
     // module, where variants live in `DIEnumerator` nodes the dumper does
     // not serialize as members). With no member payloads, emit the two
     // conventional variants; the body still compiles because both arms
@@ -258,6 +264,9 @@ fn detect_enum_shape(
                 ("Ok".to_string(), Some(named_ty("i64")), Some(0)),
                 ("Err".to_string(), Some(named_ty("i64")), Some(1)),
             ],
+            // 128-bit DI size with enumerator-only variants: smallest repr
+            // covering both discriminants; the body only matches 0/1.
+            repr: "u8".to_string(),
         });
     }
     None
@@ -356,7 +365,7 @@ fn enum_item(e: &EnumShape, attr_gen: &AttrIdGenerator) -> ast::Item {
                 tokens: None,
             }
         }
-        EnumShape::Tagged { name, variants } => {
+        EnumShape::Tagged { name, variants, repr } => {
             let variants: ThinVec<ast::Variant> = variants
                 .iter()
                 .map(|(vname, payload, disc)| {
@@ -394,8 +403,26 @@ fn enum_item(e: &EnumShape, attr_gen: &AttrIdGenerator) -> ast::Item {
                     }
                 })
                 .collect();
+            // E0732: tuple variants with explicit discriminants require a
+            // `#[repr(int)]`. The repr comes from the DI tag width.
+            let mut attrs = ast::AttrVec::new();
+            let int_sym = match repr.as_str() {
+                "u8" => sym::u8,
+                "u16" => sym::u16,
+                "u32" => sym::u32,
+                "u64" => sym::u64,
+                "u128" => sym::u128,
+                "i8" => sym::i8,
+                "i16" => sym::i16,
+                "i32" => sym::i32,
+                "i64" => sym::i64,
+                "i128" => sym::i128,
+                "usize" => sym::usize,
+                _ => sym::u8,
+            };
+            attrs.push(mk_attr_nested_word(attr_gen, ast::AttrStyle::Outer, sym::repr, int_sym, DUMMY_SP));
             ast::Item {
-                attrs: ast::AttrVec::new(),
+                attrs,
                 id: DUMMY_NODE_ID,
                 span: DUMMY_SP,
                 vis: ast::Visibility { span: DUMMY_SP, kind: ast::VisibilityKind::Public },
