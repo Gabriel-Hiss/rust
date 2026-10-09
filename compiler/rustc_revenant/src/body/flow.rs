@@ -86,9 +86,18 @@ impl<'a> FlowCx<'a> {
     }
 
     pub(crate) fn lower(&mut self) -> ast::Block {
+        // Alloca-to-source aliasing: `alloca` + single `store <src>` + only
+        // `load`s means the local is just a spill of `<src>` (typically a
+        // parameter). Map the alloca's SSA name to the source ident so loads
+        // read the parameter directly instead of a zero-initialized integer.
+        self.alias_spill_allocas();
         let mut stmts = Vec::new();
-        // Locals first: `let mut <name>: <ty> = <zero>;`.
+        // Locals first: `let mut <name>: <ty> = <zero>;`, skipping aliased
+        // allocas (they are plain ident aliases, no storage needed).
         for local in self.func.locals.clone() {
+            if self.expr.names.aliased(&local.name) {
+                continue;
+            }
             let ident = self
                 .expr
                 .names
@@ -454,6 +463,15 @@ impl<'a> FlowCx<'a> {
             let vname = v.name.clone();
             let ident = self.expr.names.ssa(&vname);
             match v.opcode.as_str() {
+                "alloca" => {
+                    // Local declarations are emitted before block instructions.
+                    self.defined.insert(name.clone());
+                }
+                // The initializing spill store is dead once the alloca is
+                // aliased to its source: loads already read the source.
+                "store" if self.store_targets_alias(&v) => {
+                    self.defined.insert(name.clone());
+                }
                 "store" => out.push(self.expr.store_stmt(&v)),
                 "call" if v.ty.is_void => {
                     let e = self.expr.call_expr(&v);
@@ -489,7 +507,7 @@ impl<'a> FlowCx<'a> {
         };
         match term.opcode.as_str() {
             "ret" => {
-                let v = term.ret.clone().map(|r| self.expr.operand(&r, &term.ret_ty));
+                let v = term.ret.clone().map(|r| self.ret_expr(&r, &term.ret_ty));
                 out.push(dummy_stmt(ast::StmtKind::Semi(dummy_expr_kind(
                     ast::ExprKind::Ret(v),
                 ))));
@@ -533,7 +551,7 @@ impl<'a> FlowCx<'a> {
         };
         match term.opcode.as_str() {
             "ret" => {
-                let v = term.ret.clone().map(|r| self.expr.operand(&r, &term.ret_ty));
+                let v = term.ret.clone().map(|r| self.ret_expr(&r, &term.ret_ty));
                 out.push(dummy_stmt(ast::StmtKind::Semi(dummy_expr_kind(
                     ast::ExprKind::Ret(v),
                 ))));
@@ -552,6 +570,149 @@ impl<'a> FlowCx<'a> {
 
     fn term(&self, bi: usize) -> Option<&Terminator> {
         self.expr.values.terms.get(&bi)
+    }
+
+    /// Shared return-expression lowering used by both plain and region
+    /// terminators: lower the operand, then cast scalar-integer returns to
+    /// the function's DI return type (`func.di_sig` element 0 via the type
+    /// builder). Integer IR has no signedness, so `term.ret_ty` alone maps
+    /// `i32` results to `u32`; the DI type carries the real signedness.
+    /// Aggregate (enum) returns are untouched.
+    fn ret_expr(
+        &mut self,
+        op: &crate::body::values::Operand,
+        ret_ty: &crate::body::values::ValTy,
+    ) -> Box<ast::Expr> {
+        let e = self.expr.operand(&op.clone(), ret_ty);
+        // Only scalar integers need the cast (bool/float/ptr/void flow bare).
+        if ret_ty.int_bits.is_none() || ret_ty.is_bool {
+            return e;
+        }
+        let di_ret = match &self.func.di_sig {
+            crate::ir::DiTy::Subroutine { types } => types.first().cloned().unwrap_or(crate::ir::DiTy::None),
+            _ => crate::ir::DiTy::None,
+        };
+        let target = self.expr.types.ty(&self.func.ret, &di_ret);
+        // Same type needs no cast: compare the target's integer name against
+        // the current unsigned rendering (structural, no pretty-printing).
+        let cur_name = match ret_ty.int_bits.map(crate::body::expr::snap_bits) {
+            Some(1) => "bool",
+            Some(8) => "u8",
+            Some(16) => "u16",
+            Some(32) => "u32",
+            Some(64) => "u64",
+            Some(128) => "u128",
+            _ => "u64",
+        };
+        if ty_int_name(&target).is_some_and(|t| t == cur_name) {
+            return e;
+        }
+        // Cast only to plain integer targets; anything else flows bare.
+        if ty_int_name(&target).is_some() {
+            return Box::new(ast::Expr {
+                id: rustc_ast::ast::DUMMY_NODE_ID,
+                kind: ast::ExprKind::Cast(e, Box::new(target)),
+                span: rustc_span::DUMMY_SP,
+                attrs: ast::AttrVec::new(),
+                tokens: None,
+            });
+        }
+        e
+    }
+    /// True when a store writes to an aliased-away alloca (elide it).
+    fn store_targets_alias(&self, v: &crate::body::values::Value) -> bool {
+        if v.operands.len() < 2 {
+            return false;
+        }
+        match &v.operands[1] {
+            crate::body::values::Operand::Ssa(dst) => self.expr.names.aliased(dst),
+            _ => false,
+        }
+    }
+
+    /// Map spill allocas to their stored source: for each local whose only
+    /// store is `store <src>, <alloca>` and whose uses are all `load`s,
+    /// record `alloca -> src` in the name table and mark the store
+    /// elided (loads then read the source ident directly).
+    fn alias_spill_allocas(&mut self) {
+        use crate::body::values::Operand;
+        // Collect (alloca-name, src-operand) from single stores.
+        let mut stores: Vec<(String, Operand)> = Vec::new();
+        let mut store_count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for block in &self.func.blocks {
+            for insn in &block.insns {
+                if insn.opcode != "store" || insn.text.contains("volatile") {
+                    continue;
+                }
+                let v = crate::body::values::parse_value_for_stmt(insn);
+                if v.operands.len() < 2 {
+                    continue;
+                }
+                if let Operand::Ssa(dst) = &v.operands[1] {
+                    // Only allocas (locals), not arbitrary pointers.
+                    if self.func.locals.iter().any(|l| &l.name == dst) {
+                        *store_count.entry(dst.clone()).or_default() += 1;
+                        stores.push((dst.clone(), v.operands[0].clone()));
+                    }
+                }
+            }
+        }
+        for (dst, src) in stores {
+            if store_count.get(&dst).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            // All uses of the alloca must be loads (no GEP/store/call use).
+            if !self.alloca_uses_are_loads(&dst) {
+                continue;
+            }
+            self.expr.names.alias(&dst, &src, &self.expr.values);
+        }
+    }
+
+    /// True when every mention of `%name` outside its store is a `load`
+    /// pointer operand (or a dbg record, which carries no codegen).
+    fn alloca_uses_are_loads(&self, name: &str) -> bool {
+        for block in &self.func.blocks {
+            for insn in &block.insns {
+                if !insn.text.contains(&format!("%{name}")) {
+                    continue;
+                }
+                match insn.opcode.as_str() {
+                    "store" => {
+                        // The single initializing store is fine; any other
+                        // store through this pointer blocks aliasing.
+                        let v = crate::body::values::parse_value_for_stmt(insn);
+                        let is_init = v.operands.len() >= 2
+                            && matches!(&v.operands[1], crate::body::values::Operand::Ssa(n) if n == name);
+                        if !is_init {
+                            return false;
+                        }
+                    }
+                    "load" | "dbg.declare" | "dbg.value" | "alloca" => {}
+                    _ => {
+                        // GEP, call, or other use: keep the alloca real.
+                        // (GEP results feed loads the alias cannot express
+                        // without struct knowledge.)
+                        if insn.opcode == "getelementptr" {
+                            return false;
+                        }
+                        // Unknown use: be conservative unless it is the
+                        // defining alloca itself.
+                        if insn.opcode != "alloca" {
+                            // Scan operands: only the pointer side matters.
+                            let v = crate::body::values::parse_value_for_stmt(insn);
+                            let mentions = v.operands.iter().any(|o| {
+                                matches!(o, crate::body::values::Operand::Ssa(n) if n == name)
+                            });
+                            if mentions {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn merge_of(&self, bi: usize) -> Option<usize> {
@@ -702,8 +863,8 @@ impl<'a> FlowCx<'a> {
         incl: bool,
         step: i64,
     ) -> Box<ast::Expr> {
-        let lo = self.expr.operand(&Operand::Other(lo), &ValTy::default());
-        let hi = self.expr.operand(&Operand::Other(hi), &ValTy::default());
+        let lo = self.expr.operand(&bound_operand(&lo), &ValTy::default());
+        let hi = self.expr.operand(&bound_operand(&hi), &ValTy::default());
         let limits = if incl { ast::RangeLimits::Closed } else { ast::RangeLimits::HalfOpen };
         let range = dummy_expr_kind(ast::ExprKind::Range(Some(lo), Some(hi), limits));
         if step == 1 {
@@ -1107,17 +1268,20 @@ fn arm_has_break(arm: &ast::Arm) -> bool {
 }
 
 fn label_ident(label: &str) -> Ident {
-    Ident::new(Symbol::intern(label.trim_start_matches('\'')), DUMMY_SP)
+    // Labels print via `print_ident`, which renders lifetime idents from
+    // their leading `'`. Keep the quote: `l1` would print as a plain ident.
+    let name = if label.starts_with('\'') { label.to_string() } else { format!("'{label}") };
+    Ident::new(Symbol::intern(&name), DUMMY_SP)
 }
 
 fn strip_label(label: &Option<String>) -> Option<String> {
-    label.clone().map(|l| l.trim_start_matches('\'').trim_end_matches(':').to_string())
+    // Keep the leading `'` so `continue 'l1` matches `Label { ident: 'l1 }`.
+    label.clone().map(|l| l.trim_end_matches(':').to_string())
 }
 
 fn attach_label(e: Box<ast::Expr>, label: Option<String>) -> Box<ast::Expr> {
     let Some(label) = label else { return e };
-    let ident = Ident::new(Symbol::intern(label.trim_start_matches('\'')), DUMMY_SP);
-    let lab = Some(ast::Label { ident });
+    let lab = Some(ast::Label { ident: label_ident(&label) });
     match e.kind {
         ast::ExprKind::Loop(block, _, span) => {
             Box::new(ast::Expr {
@@ -1137,4 +1301,55 @@ fn attach_label(e: Box<ast::Expr>, label: Option<String>) -> Box<ast::Expr> {
         }),
         _ => e,
     }
+}
+/// Plain integer name of a lowered type (`i32`, `u64`, ...), or `None` for
+/// anything else (aggregates, pointers, floats). Structural check so return
+/// casts never need pretty-printing.
+fn ty_int_name(ty: &ast::Ty) -> Option<&'static str> {
+    if let ast::TyKind::Path(None, path) = &ty.kind {
+        if let Some(ident) = path.as_single_argless_ident() {
+            return match ident.name.as_str() {
+                "i8" => Some("i8"),
+                "i16" => Some("i16"),
+                "i32" => Some("i32"),
+                "i64" => Some("i64"),
+                "i128" => Some("i128"),
+                "isize" => Some("isize"),
+                "u8" => Some("u8"),
+                "u16" => Some("u16"),
+                "u32" => Some("u32"),
+                "u64" => Some("u64"),
+                "u128" => Some("u128"),
+                "usize" => Some("usize"),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+/// Range bound text to operand: numeric bounds become `Int` literals (never
+/// opaque `_0` idents), SSA names stay references, anything else passes
+/// through for the expression layer to resolve.
+fn bound_operand(text: &str) -> Operand {
+    let t = text.trim().trim_start_matches('%');
+    // Integer literal (decimal or hex, signed): Int.
+    if t.parse::<i128>().is_ok()
+        || t.parse::<u128>().is_ok()
+        || (t.starts_with('-') && t[1..].parse::<u128>().is_ok())
+        || t.starts_with("0x")
+        || t.starts_with("-0x")
+    {
+        return Operand::Int(t.to_string());
+    }
+    // `true`/`false`/`null`/`undef` constants.
+    if t == "true" {
+        return Operand::Bool(true);
+    }
+    if t == "false" {
+        return Operand::Bool(false);
+    }
+    if matches!(t, "null" | "none" | "zeroinitializer" | "undef" | "poison") {
+        return Operand::Null;
+    }
+    Operand::Ssa(t.to_string())
 }
