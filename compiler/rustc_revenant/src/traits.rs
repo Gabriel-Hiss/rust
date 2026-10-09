@@ -31,7 +31,7 @@ pub trait TypeBuilder {
 
     /// Recover a constructor path for an enum value built from an LLVM
     /// aggregate and its discriminant.
-    fn enum_ctor(&self, item: &str, disc: i128) -> Option<(String, String)> {
+    fn enum_ctor(&self, item: &str, disc: i128) -> Option<(String, String, Option<ast::Ty>)> {
         let _ = (item, disc);
         None
     }
