@@ -17,9 +17,11 @@ pub mod layout;
 pub mod model;
 pub mod scalar;
 
-use rustc_ast::ast::{self, DUMMY_NODE_ID};
-use rustc_ast::attr::AttrIdGenerator;
-use rustc_span::{DUMMY_SP, Ident, Symbol};
+use rustc_ast::ast::{self, AttrArgs, AttrItem, DelimArgs, DUMMY_NODE_ID};
+use rustc_ast::attr::{AttrIdGenerator, mk_attr_from_item, mk_attr_name_value_str};
+use rustc_ast::token::{Delimiter, IdentKind, Token, TokenKind, LitKind};
+use rustc_ast::tokenstream::{DelimSpan, Spacing, TokenStream, TokenTree};
+use rustc_span::{DUMMY_SP, Ident, Symbol, sym};
 
 use crate::ir::{DiTy, Module, Ty};
 use crate::traits::TypeBuilder;
@@ -283,16 +285,24 @@ impl TypeBuilder for Types {
             self.cx().register(tag, &name, size_bits, &members, lowered);
         }
         // Globals: string constants become `&'static str` statics; other
-        // globals keep their IR type. Items are emitted here (not in the
-        // body builder) so every function sees them.
+        // globals keep their IR type. API-set IAT names instead become real
+        // foreign function declarations, keyed by their import library.
         let mut items = Vec::new();
+        let mut imports = std::collections::BTreeMap::<String, Vec<(String, String)>>::new();
         for g in &module.globals {
+            if let Some((library, symbol)) = api_import(&g.name) {
+                imports.entry(library).or_default().push((g.name.clone(), symbol));
+                continue;
+            }
             if g.is_decl {
                 continue;
             }
             if let Some(s) = string_global(&g.ty, &g.init) {
                 items.push(static_str_item(&g.name, s));
             }
+        }
+        for (library, functions) in imports {
+            items.push(import_block(&library, &functions, &self.attr_gen));
         }
         let cx = self.cx.take().unwrap_or_else(LayoutCx::new);
         // Snapshot enum shapes before `finish` consumes the collector:
@@ -303,6 +313,153 @@ impl TypeBuilder for Types {
         self.cx = Some(LayoutCx::new());
         out
     }
+}
+
+fn api_import(name: &str) -> Option<(String, String)> {
+    let rest = name.strip_prefix("api_")?;
+    let (dll, symbol) = if let Some(pair) = rest.split_once("__") {
+        pair
+    } else {
+        let bytes = rest.as_bytes();
+        let mut found = None;
+        for i in 0..bytes.len().saturating_sub(1) {
+            if bytes[i] != b'_' || bytes[i + 1] != b'l' {
+                continue;
+            }
+            let mut end = i + 2;
+            let mut valid = true;
+            for part in 0..3 {
+                let start = end;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end == start {
+                    valid = false;
+                    break;
+                }
+                if part < 2 {
+                    if bytes.get(end) != Some(&b'_') {
+                        valid = false;
+                        break;
+                    }
+                    end += 1;
+                }
+            }
+            if valid && bytes.get(end) == Some(&b'_') {
+                found = Some((&rest[..end], &rest[end + 1..]));
+                break;
+            }
+        }
+        found?
+    };
+    if dll.is_empty() || symbol.is_empty() {
+        return None;
+    }
+    Some((format!("api-{}", dll.replace('_', "-")), symbol.to_string()))
+}
+
+fn import_block(
+    library: &str,
+    functions: &[(String, String)],
+    attr_gen: &AttrIdGenerator,
+) -> ast::Item {
+    let functions = functions
+        .iter()
+        .map(|(name, symbol)| import_function(name, symbol, attr_gen))
+        .collect();
+    let name = sym::name;
+    let value = Symbol::intern(library);
+    let args = [
+        TokenKind::Ident(name, IdentKind::Normal),
+        TokenKind::Eq,
+        TokenKind::lit(
+            LitKind::Str,
+            rustc_ast::util::literal::escape_string_symbol(value),
+            None,
+        ),
+    ]
+    .into_iter()
+    .map(|kind| TokenTree::Token(Token::new(kind, DUMMY_SP), Spacing::Alone))
+    .collect();
+    let link = mk_attr_from_item(
+        attr_gen,
+        AttrItem {
+            unsafety: ast::Safety::Default,
+            path: ast::Path::from_ident(Ident::new(sym::link, DUMMY_SP)),
+            args: AttrArgs::Delimited(DelimArgs {
+                dspan: DelimSpan::from_single(DUMMY_SP),
+                delim: Delimiter::Parenthesis,
+                tokens: TokenStream::new(args),
+            }),
+            span: DUMMY_SP,
+        },
+        None,
+        ast::AttrStyle::Outer,
+        DUMMY_SP,
+    );
+    ast::Item {
+        attrs: ast::AttrVec::from_iter([link]),
+        id: DUMMY_NODE_ID,
+        span: DUMMY_SP,
+        vis: ast::Visibility { span: DUMMY_SP, kind: ast::VisibilityKind::Public },
+        kind: ast::ItemKind::ForeignMod(ast::ForeignMod {
+            extern_span: DUMMY_SP,
+            safety: ast::Safety::Unsafe(DUMMY_SP),
+            abi: Some(ast::StrLit {
+                symbol: sym::C,
+                suffix: None,
+                symbol_unescaped: sym::C,
+                style: ast::StrStyle::Cooked,
+                span: DUMMY_SP,
+            }),
+            items: functions,
+        }),
+        tokens: None,
+    }
+}
+
+fn import_function(
+    name: &str,
+    symbol: &str,
+    attr_gen: &AttrIdGenerator,
+) -> Box<ast::ForeignItem> {
+    let link_name = mk_attr_name_value_str(
+        attr_gen,
+        ast::AttrStyle::Outer,
+        sym::link_name,
+        Symbol::intern(symbol),
+        DUMMY_SP,
+    );
+    let function = Box::new(ast::Fn {
+        defaultness: ast::Defaultness::Final(DUMMY_SP),
+        ident: Ident::new(Symbol::intern(&crate::lower::sanitize_ident(name)), DUMMY_SP),
+        generics: ast::Generics::default(),
+        sig: ast::FnSig {
+            header: ast::FnHeader {
+                constness: ast::Const::No,
+                coroutine_marker: None,
+                safety: ast::Safety::Default,
+                ext: ast::Extern::None,
+            },
+            decl: Box::new(ast::FnDecl {
+                inputs: Default::default(),
+                output: ast::FnRetTy::Default(DUMMY_SP),
+            }),
+            span: DUMMY_SP,
+        },
+        contract: None,
+        define_opaque: None,
+        body: None,
+        eii_impl: None,
+    });
+    Box::new(ast::ForeignItem {
+        attrs: ast::AttrVec::from_iter([link_name]),
+        id: DUMMY_NODE_ID,
+        span: DUMMY_SP,
+        vis: ast::Visibility { span: DUMMY_SP, kind: ast::VisibilityKind::Public },
+        kind: ast::ForeignItemKind::Fn(function),
+        tokens: None,
+    })
 }
 
 /// A global whose initializer is a constant `i8` array (NUL-terminated):

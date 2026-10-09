@@ -577,6 +577,10 @@ impl<'a> ExprCx<'a> {
             }
             return self.int_lit_suffixed(0, sym::usize);
         }
+        if g.starts_with("api_") {
+            let symbol = self.path(&sanitize_owned(g));
+            return self.cast_usize(symbol);
+        }
         let symbol = self.path(&sanitize_owned(g));
         let address = self.method_call(symbol, "as_ptr", Vec::new());
         self.cast_usize(address)
@@ -882,6 +886,11 @@ impl<'a> ExprCx<'a> {
         let ops = v.operands.clone();
         if ops.is_empty() {
             return self.zero_expr(&v.ty);
+        }
+        if let Operand::Global(name) = &ops[0] {
+            if name.starts_with("api_") {
+                return self.global_ref(name);
+            }
         }
         // Alloca-backed sources (locals the name table maps) read the slot
         // directly, never `*slot`. The frame pointer is one: `%v_frame`
