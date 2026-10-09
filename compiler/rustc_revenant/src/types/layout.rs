@@ -264,9 +264,9 @@ fn detect_enum_shape(
                 ("Ok".to_string(), Some(named_ty("i64")), Some(0)),
                 ("Err".to_string(), Some(named_ty("i64")), Some(1)),
             ],
-            // 128-bit DI size with enumerator-only variants: smallest repr
-            // covering both discriminants; the body only matches 0/1.
-            repr: "u8".to_string(),
+            // 128-bit DI size, `{ i64, i64 }` aggregate, `i64 0/1` tags in
+            // the fixture: the tag is pointer-width, so repr(u64).
+            repr: "u64".to_string(),
         });
     }
     None
