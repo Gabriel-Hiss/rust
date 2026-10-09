@@ -29,6 +29,13 @@ pub trait TypeBuilder {
     /// Lower a value type, preferring the DI type when it is informative.
     fn ty(&mut self, ty: &Ty, di: &DiTy) -> ast::Ty;
 
+    /// Recover a constructor path for an enum value built from an LLVM
+    /// aggregate and its discriminant.
+    fn enum_ctor(&self, item: &str, disc: i128) -> Option<(String, String)> {
+        let _ = (item, disc);
+        None
+    }
+
     /// Extra items (structs, etc.) this module needs for its DI composite
     /// types. Called once per module before functions are lowered.
     fn preamble_items(&mut self, module: &Module) -> Vec<ast::Item> {
