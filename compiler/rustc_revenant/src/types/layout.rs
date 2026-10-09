@@ -61,6 +61,10 @@ pub struct StructItem {
 /// shapes detected from niche/tagged layouts. Field types are lowered
 /// eagerly; final items are built in [`finish`] so forward references
 /// resolve by name.
+///
+/// Body builders can query recovered enums through [`enum_for_ir`] so
+/// `insertvalue`-built aggregates lower to the same `Type::Variant`
+/// constructor paths the preamble items declare.
 pub struct LayoutCx {
     structs: Vec<StructItem>,
     enums: Vec<EnumShape>,
@@ -81,6 +85,24 @@ impl EnumShape {
     pub fn type_name(&self) -> &str {
         match self {
             EnumShape::NicheOption { name, .. } | EnumShape::Tagged { name, .. } => name,
+        }
+    }
+
+    /// `(variant name, has payload)` pairs in declaration order. A body
+    /// builder constructing a value picks the entry by discriminant value
+    /// (position in this list for `insertvalue` tags 0/1) and emits
+    /// `Type::Variant(payload?)` — or `Type::Variant` bare when the entry
+    /// has no payload.
+    pub fn variant_names(&self) -> Vec<(String, bool)> {
+        match self {
+            // Niche options lower to `type X = Option<T>`: constructors are
+            // `None` and `Some(payload)`.
+            EnumShape::NicheOption { .. } => {
+                vec![("None".to_string(), false), ("Some".to_string(), true)]
+            }
+            EnumShape::Tagged { variants, .. } => {
+                variants.iter().map(|(n, p, _)| (n.clone(), p.is_some())).collect()
+            }
         }
     }
 }
@@ -109,6 +131,15 @@ impl LayoutCx {
             self.enums.push(e);
         }
     }
+
+    /// Find the recovered enum shape for a normalized item name (the same
+    /// string [`register`] turned into a type reference). Body builders use
+    /// this to construct `Type::Variant(..)` values for `insertvalue`-built
+    /// aggregates instead of guessing variant names.
+    pub fn enum_by_name(&self, item_name: &str) -> Option<&EnumShape> {
+        self.enums.iter().find(|e| e.type_name() == item_name)
+    }
+
     /// Register a composite and return the type referencing it. Members are
     /// already lowered (`lowered[i]` is the type of `members[i]`), so no
     /// re-entrant closure is needed. Enum-shaped composites become enum

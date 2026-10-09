@@ -100,6 +100,14 @@ impl Types {
         self.cx.get_or_insert_with(LayoutCx::new)
     }
 
+    /// The recovered enum shapes registered so far (after `preamble_items`
+    /// this covers the whole module). Body builders use this with
+    /// [`layout::EnumShape::variant_names`] to emit `Type::Variant`
+    /// constructors for `insertvalue`-built aggregates.
+    pub fn enums(&self) -> &[layout::EnumShape] {
+        self.cx.as_ref().map(|cx| cx.enums()).unwrap_or(&[])
+    }
+
     /// Lower with an explicit collector (used for preamble pre-registration
     /// and for composite members).
     fn ty_in(&mut self, ty: &Ty, di: &DiTy) -> ast::Ty {
@@ -373,4 +381,28 @@ pub fn global_name(raw: &str) -> String {
 pub fn slice_param(pointee: &DiTy, mutable: bool, types: &mut impl TypeBuilder) -> ast::Ty {
     let elt = types.ty(&Ty::Int(8), pointee);
     layout::slice_ref_ty(elt, mutable)
+}
+
+/// Constructor path for a recovered enum variant: `(Type, Variant)`.
+/// `shape` comes from [`Types::enums`] (matched by normalized item name);
+/// `disc` is the `insertvalue` tag value (position into `variant_names`).
+/// Returns `None` when the discriminant has no variant (caller falls back
+/// to the raw aggregate).
+pub fn enum_ctor(shape: &layout::EnumShape, disc: i128) -> Option<(String, String)> {
+    let names = shape.variant_names();
+    let idx = shape_variant_index(shape, disc)?;
+    let (variant, _) = names.get(idx)?.clone();
+    Some((shape.type_name().to_string(), variant))
+}
+
+/// Index into `variant_names` for a discriminant value. Tagged enums use
+/// declaration order (disc 0 -> first variant, 1 -> second); niche options
+/// map nonzero -> `Some`, zero -> `None`.
+fn shape_variant_index(shape: &layout::EnumShape, disc: i128) -> Option<usize> {
+    match shape {
+        layout::EnumShape::NicheOption { .. } => Some(if disc == 0 { 0 } else { 1 }),
+        layout::EnumShape::Tagged { variants, .. } => {
+            variants.iter().position(|(_, _, d)| *d == Some(disc))
+        }
+    }
 }
