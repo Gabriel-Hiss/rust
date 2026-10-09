@@ -246,7 +246,7 @@ impl TypeBuilder for Types {
         self.ty_in(ty, di)
     }
 
-    fn enum_ctor(&self, item: &str, disc: i128) -> Option<(String, String)> {
+    fn enum_ctor(&self, item: &str, disc: i128) -> Option<(String, String, Option<ast::Ty>)> {
         let shape = self.enums().iter().find(|e| e.type_name() == item)?;
         enum_ctor(shape, disc)
     }
@@ -388,26 +388,34 @@ pub fn slice_param(pointee: &DiTy, mutable: bool, types: &mut impl TypeBuilder) 
     layout::slice_ref_ty(elt, mutable)
 }
 
-/// Constructor path for a recovered enum variant: `(Type, Variant)`.
+/// Constructor path for a recovered enum variant: `(Type, Variant, payload)`.
 /// `shape` comes from [`Types::enums`] (matched by normalized item name);
 /// `disc` is the `insertvalue` tag value (position into `variant_names`).
 /// Returns `None` when the discriminant has no variant (caller falls back
-/// to the raw aggregate).
-pub fn enum_ctor(shape: &layout::EnumShape, disc: i128) -> Option<(String, String)> {
-    let names = shape.variant_names();
+/// to the raw aggregate). The payload is the declared variant field type,
+/// cloned from the shape — the body casts the integer value to it, fixing
+/// the `u64` param vs `i64` payload mismatch in the acceptance fixture.
+pub fn enum_ctor(shape: &layout::EnumShape, disc: i128) -> Option<(String, String, Option<ast::Ty>)> {
     let idx = shape_variant_index(shape, disc)?;
-    let (variant, _) = names.get(idx)?.clone();
-    Some((shape.type_name().to_string(), variant))
+    let (variant, _) = shape.variant_names().get(idx)?.clone();
+    let payload = shape_variant_payload(shape, idx);
+    Some((shape.type_name().to_string(), variant, payload))
 }
 
-/// Index into `variant_names` for a discriminant value. Tagged enums use
-/// declaration order (disc 0 -> first variant, 1 -> second); niche options
-/// map nonzero -> `Some`, zero -> `None`.
-fn shape_variant_index(shape: &layout::EnumShape, disc: i128) -> Option<usize> {
+/// Declared field type of variant `idx` (`None` for unit variants).
+fn shape_variant_payload(shape: &layout::EnumShape, idx: usize) -> Option<ast::Ty> {
     match shape {
-        layout::EnumShape::NicheOption { .. } => Some(if disc == 0 { 0 } else { 1 }),
+        // Niche options lower to `type X = Option<T>`: `Some` carries the
+        // payload, `None` is unit. Index 0 is `None`, 1 is `Some`.
+        layout::EnumShape::NicheOption { payload, .. } => {
+            if idx == 1 {
+                Some((**payload).clone())
+            } else {
+                None
+            }
+        }
         layout::EnumShape::Tagged { variants, .. } => {
-            variants.iter().position(|(_, _, d)| *d == Some(disc))
+            variants.get(idx)?.1.clone()
         }
     }
 }
