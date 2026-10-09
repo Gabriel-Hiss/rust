@@ -163,7 +163,15 @@ impl Names {
         let _ = values;
         let src_ident = match src {
             crate::body::values::Operand::Ssa(n) => {
-                if let Some(s) = self.ssa.get(n) {
+                // Locals and existing bindings win over minting: the frame
+                // array `%frame` is itself a local, so aliasing `%v_frame`
+                // to it must produce `frame`, never a fresh `v_frame_1`
+                // that no `let` will ever bind.
+                if let Some(s) = self.aliases.get(n) {
+                    s.clone()
+                } else if let Some(s) = self.locals.get(n) {
+                    s.clone()
+                } else if let Some(s) = self.ssa.get(n) {
                     s.clone()
                 } else if let Ok(idx) = n.parse::<usize>() {
                     if let Some(p) = self.param(idx).map(str::to_string) {
@@ -177,7 +185,6 @@ impl Names {
             }
             _ => return,
         };
-        self.aliases.insert(dst.to_string(), src_ident.clone());
         self.ssa.insert(dst.to_string(), src_ident.clone());
         if let Some(local) = self.locals.get(dst).cloned() {
             self.ssa.insert(local, src_ident);
@@ -227,6 +234,13 @@ pub(crate) struct ExprCx<'a> {
     /// Normalized enum item name from the function's return DI composite
     /// (e.g. `Result_i64__i64_`); `insertvalue` tags build its variants.
     pub(crate) enum_ret: Option<String>,
+    /// SSA names whose `let` statement has already been emitted. Owned here
+    /// (not in the flow pass) so `ssa_ref` can tell a real binding from a
+    /// speculative mint.
+    pub(crate) defined: FxHashSet<String>,
+    /// SSA names the flow pass binds with `let` (multi-use or impure).
+    /// Filled by the flow pass before lowering.
+    pub(crate) bound: FxHashSet<String>,
     cache: FxHashMap<String, ast::ExprKind>,
     active: FxHashSet<String>,
 }
@@ -256,6 +270,8 @@ impl<'a> ExprCx<'a> {
             types,
             externs,
             enum_ret: enum_ret_of(func),
+            defined: FxHashSet::default(),
+            bound: FxHashSet::default(),
             cache: FxHashMap::default(),
             active: FxHashSet::default(),
         }
@@ -274,6 +290,8 @@ impl<'a> ExprCx<'a> {
             types,
             externs: FxHashSet::default(),
             enum_ret: None,
+            defined: FxHashSet::default(),
+            bound: FxHashSet::default(),
             cache: FxHashMap::default(),
             active: FxHashSet::default(),
         }
@@ -366,16 +384,103 @@ impl<'a> ExprCx<'a> {
             Operand::Global(g) => self.global_ref(g),
             Operand::Label(l) => self.path(&sanitize_owned(l)),
             // `Other` covers textual leftovers: resolve through the SSA
-            // table first so names like `tmp` (from `%tmp`) bind, and
-            // only fall back to a sanitized path otherwise.
+            // table first so names like `tmp` (from `%tmp`) bind. Constant
+            // expressions like `ptrtoint (ptr @g to i64)` lower through the
+            // value path; only the true fallback sanitizes to an ident.
             Operand::Other(s) => {
                 let t = s.trim().trim_start_matches('%');
                 if let Some(resolved) = self.names.ssa.get(t).cloned() {
                     return self.path(&resolved);
                 }
+                if let Some(e) = self.const_expr(s, want_ty) {
+                    return e;
+                }
                 self.path(&sanitize_owned(s))
             }
         }
+    }
+
+    /// Lower an LLVM constant-expression operand (`opcode (operands...)`)
+    /// by parsing it into a synthetic [`Value`] and running `value_expr`.
+    /// Returns `None` when the text is not a recognized constant expr.
+    fn const_expr(&mut self, s: &str, want_ty: &ValTy) -> Option<Box<ast::Expr>> {
+        let s = s.trim();
+        let open = s.find('(')?;
+        if !s.ends_with(')') {
+            return None;
+        }
+        let head = s[..open].trim();
+        let inner = &s[open + 1..s.len() - 1];
+        let mut head_parts = head.splitn(2, |c: char| c.is_whitespace());
+        let opcode = head_parts.next()?;
+        // Flags between the opcode and `(` (`inbounds`, `nuw`, ...) get
+        // prepended to the operand text so the shared parsers consume them.
+        let inner_owned;
+        let rest: &str = match head_parts.next() {
+            Some(flags) if !flags.is_empty() => {
+                inner_owned = format!("{flags} {inner}");
+                &inner_owned
+            }
+            _ => inner,
+        };
+        let mut v = Value {
+            name: String::new(),
+            opcode: opcode.to_string(),
+            ty: ValTy::default(),
+            op_ty: ValTy::default(),
+            operands: Vec::new(),
+            flags: Vec::new(),
+            callee: None,
+            callee_indirect: false,
+            text: s.to_string(),
+            opaque: false,
+        };
+        match opcode {
+            // Casts: `ptrtoint (ptr @g to i64)` — the `to <ty>` suffix is the
+            // result type, the rest is the single operand.
+            "ptrtoint" | "inttoptr" | "bitcast" | "trunc" | "zext" | "sext"
+            | "fptoui" | "fptosi" | "uitofp" | "sitofp" | "fptrunc" | "fpext"
+            | "addrspacecast" => {
+                let (src, to) = rest.rsplit_once(" to ")?;
+                let (ty, op) = super::values::parse_typed_operand(src);
+                v.op_ty = ty;
+                v.operands.push(op);
+                v.ty = ValTy::parse(to);
+            }
+            "getelementptr" => {
+                let mut rest = rest;
+                super::values::take_flags(&mut rest, &mut v);
+                super::values::parse_gep(rest, &mut v);
+            }
+            "icmp" | "fcmp" => {
+                let mut rest = rest;
+                super::values::parse_cmp(rest, &mut v);
+            }
+            "select" => {
+                let mut rest = rest;
+                super::values::parse_select(rest, &mut v);
+            }
+            "insertvalue" | "insertelement" => {
+                super::values::parse_insert(rest, &mut v);
+            }
+            "extractvalue" | "extractelement" | "add" | "sub" | "mul" | "and"
+            | "or" | "xor" | "shl" | "lshr" | "ashr" | "udiv" | "sdiv" | "urem"
+            | "srem" => {
+                let mut rest = rest;
+                super::values::parse_generic(rest, &mut v);
+            }
+            _ => return None,
+        }
+        let e = self.value_expr(&v);
+        // Adapt the result to the context type when known (`ptr @g as u64`
+        // when a u64 parameter expects an integer).
+        if (want_ty.int_bits.is_some() && v.ty.int_bits != want_ty.int_bits)
+            || (want_ty.is_ptr && !v.ty.is_ptr)
+        {
+            let ty = self.scalar_ty(want_ty);
+            return Some(dummy_expr_kind(ast::ExprKind::Cast(e, Box::new(ty))));
+        }
+        Some(e)
     }
 
     fn ssa_ref(&mut self, name: &str) -> Box<ast::Expr> {
@@ -394,22 +499,25 @@ impl<'a> ExprCx<'a> {
         if let Some(local) = self.names.locals.get(name).cloned() {
             return self.path(&local);
         }
-        // A minted ident means the flow pass bound (or will bind) this
-        // value with `let`: reference it, never inline a rebuilt copy
-        // that mints lookalike names (`v_fp36_to_i64` vs `tmp_8`).
-        if self.names.ssa.contains_key(name) {
-            let ident = self.names.ssa.get(name).cloned().unwrap();
+        // A bound value that already has its `let` printed reads the ident.
+        // The name map alone is NOT proof of a binding: mints happen on
+        // speculative paths too, so only `defined` (emitted) counts.
+        if self.defined.contains(name) {
+            let ident = self.names.ssa(name).to_string();
             return self.path(&ident);
-        }
-        let ident = self.names.ssa(name);
-        if self.active.contains(name) {
-            return self.path(&ident);
-        }
-        if let Some(kind) = self.cache.get(name).cloned() {
-            return dummy_expr_kind(kind);
         }
         if let Some(v) = self.values.lookup(name).cloned() {
             if is_pure_value(&v) {
+                // Pure values are always safe to inline at the use site:
+                // when the value is bound later this duplicates the
+                // expression, which beats a use-before-def reference.
+                if self.active.contains(name) {
+                    let ident = self.names.ssa(name).to_string();
+                    return self.path(&ident);
+                }
+                if let Some(kind) = self.cache.get(name).cloned() {
+                    return dummy_expr_kind(kind);
+                }
                 self.active.insert(name.to_string());
                 let e = self.value_expr(&v);
                 self.active.remove(name);
@@ -417,7 +525,10 @@ impl<'a> ExprCx<'a> {
                 self.cache.insert(name.to_string(), kind.clone());
                 return dummy_expr_kind(kind);
             }
+            let ident = self.names.ssa(name).to_string();
+            return self.path(&ident);
         }
+        let ident = self.names.ssa(name).to_string();
         self.path(&ident)
     }
     fn null_expr(&mut self, want_ty: &ValTy) -> Box<ast::Expr> {

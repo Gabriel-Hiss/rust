@@ -38,8 +38,6 @@ pub(crate) struct FlowCx<'a> {
     emitted: FxHashSet<usize>,
     /// SSA names used more than once (need a `let`).
     multi_use: FxHashSet<String>,
-    /// SSA names defined by a `let` already.
-    defined: FxHashSet<String>,
     /// loop label stack (for `continue` targeting).
     loop_labels: Vec<Option<String>>,
     label_counter: u32,
@@ -47,15 +45,17 @@ pub(crate) struct FlowCx<'a> {
 
 impl<'a> FlowCx<'a> {
     pub(crate) fn new(func: &'a Func, types: &'a mut dyn TypeBuilder) -> FlowCx<'a> {
-        let expr = ExprCx::for_func(func, types);
-        let values = Values::build(func);
+        let mut expr = ExprCx::for_func(func, types);
+        // One SSA table shared with the expression context; `bound` tells
+        // `ssa_ref` which names will get a `let` (so a bare entry in
+        // `names.ssa` can never masquerade as a binding).
         let n = func.blocks.len();
         let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (bi, block) in func.blocks.iter().enumerate() {
             if let Some(last) = block.insns.last() {
                 if is_term_op(&last.opcode) {
-                    if let Some(t) = values.terms.get(&bi) {
+                    if let Some(t) = expr.values.terms.get(&bi) {
                         for s in &t.succs {
                             if *s < n {
                                 succs[bi].push(*s);
@@ -71,7 +71,8 @@ impl<'a> FlowCx<'a> {
                 preds[bi + 1].push(bi);
             }
         }
-        let multi_use = count_ssa_uses(func, &values);
+        let multi_use = count_ssa_uses(func, &expr.values);
+        expr.bound = multi_use.clone();
         FlowCx {
             func,
             expr,
@@ -79,7 +80,6 @@ impl<'a> FlowCx<'a> {
             preds,
             emitted: FxHashSet::default(),
             multi_use,
-            defined: FxHashSet::default(),
             loop_labels: Vec::new(),
             label_counter: 0,
         }
@@ -462,15 +462,20 @@ impl<'a> FlowCx<'a> {
             None => return,
         };
         let values = self.expr.values.per_block.get(bi).cloned().unwrap_or_default();
-        // Pre-mint idents for operands defined earlier in this block: when
-        // `call f(%11)` lowers before `%11`'s own `let`, the operand must
-        // still reuse the definition's ident, not a fresh lookalike.
+        // Pre-mint idents for BOUND operands defined earlier in this block:
+        // when `call f(%11)` lowers before `%11`'s own `let`, the operand
+        // must still reuse the definition's ident, not a fresh lookalike.
+        // Names that never bind (single-use inlineables like `%9 =
+        // ptrtoint`) MUST NOT mint here — a minted-but-unbound ident reads
+        // as a dangling `tmp`/`v_` reference.
         for name in &values {
             let Some(v) = self.expr.values.lookup(name).cloned() else { continue };
             for op in &v.operands {
                 if let crate::body::values::Operand::Ssa(n) = op {
-                    let n = n.clone();
-                    self.resolve_ssa(&n);
+                    if self.expr.bound.contains(n.as_str()) {
+                        let n = n.clone();
+                        self.resolve_ssa(&n);
+                    }
                 }
             }
         }
@@ -479,7 +484,7 @@ impl<'a> FlowCx<'a> {
         // impure values always bind: their inline form (`unsafe { .. }`)
         // cannot be referenced without a name.
         for name in &values {
-            if self.defined.contains(name) {
+            if self.expr.defined.contains(name) {
                 continue;
             }
             let Some(v) = self.expr.values.lookup(name).cloned() else { continue };
@@ -491,36 +496,36 @@ impl<'a> FlowCx<'a> {
             match v.opcode.as_str() {
                 "alloca" => {
                     // Local declarations are emitted before block instructions.
-                    self.defined.insert(name.clone());
+                    self.expr.defined.insert(name.clone());
                 }
                 // The initializing spill store is dead once the alloca is
                 // aliased to its source: loads already read the source.
                 "store" if self.store_targets_alias(&v) => {
-                    self.defined.insert(name.clone());
+                    self.expr.defined.insert(name.clone());
                 }
                 // Stores through frame GEPs (`store %x, %fpN`) address the
                 // recovered `frame` bytes, which have no Rust binding: the
                 // stored value is already bound as its own `let`, so elide
                 // the store instead of referencing unbound idents.
                 "store" if self.store_targets_frame_gep(&v) => {
-                    self.defined.insert(name.clone());
+                    self.expr.defined.insert(name.clone());
                 }
                 // Frame-pointer copies (`%N = load %v_frame`) have no
                 // binding: GEPs read `frame` directly, so mark defined
                 // without emitting a `let`.
                 "load" if self.is_frame_ptr_load(&v) => {
-                    self.defined.insert(name.clone());
+                    self.expr.defined.insert(name.clone());
                 }
                 "store" => {
                     out.push(self.expr.store_stmt(&v));
-                    self.defined.insert(name.clone());
+                    self.expr.defined.insert(name.clone());
                 }
                 "call" if v.ty.is_void => {
                     // Void calls bind no name: bare statement, never
                     // `let v__badref_ = ...`.
                     let e = self.expr.call_expr(&v);
                     out.push(semi(self.expr.wrap_unsafe_expr(e, &v)));
-                    self.defined.insert(name.clone());
+                    self.expr.defined.insert(name.clone());
                 }
                 _ => {
                     let ident = self.resolve_ssa(&vname);
@@ -530,7 +535,7 @@ impl<'a> FlowCx<'a> {
                     // scalar shim (the types module owns full lowering; keep
                     // idents unannotated when the type is unclear).
                     out.push(self.let_bind(&ident, e));
-                    self.defined.insert(name.clone());
+                    self.expr.defined.insert(name.clone());
                 }
             }
         }
@@ -1080,7 +1085,11 @@ impl<'a> FlowCx<'a> {
                 return None;
             }
         }
+        // The `for` pattern binds the induction variable: mark it defined so
+        // body references read the pattern ident instead of inlining the
+        // phi's first incoming value.
         let var_ident = self.expr.names.ssa(&cond_var);
+        self.expr.defined.insert(cond_var.clone());
         let pat = self.ident_pat(&var_ident);
         let range = self.range_expr(lo_text, hi_text, incl, step);
         let mut body_s = Vec::new();

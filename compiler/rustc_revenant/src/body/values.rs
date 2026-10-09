@@ -221,7 +221,13 @@ pub(crate) fn strip_metadata_suffix(text: &str) -> &str {
             b'!' if !in_quote && depth == 0 => {
                 // `!=` never starts an attachment; metadata does.
                 if bytes.get(i + 1).is_some_and(|b| *b != b'=') {
-                    return text[..i].trim_end().trim_end_matches(',').trim_end();
+                    // Trim BOTH ends: `I.print` indents every instruction
+                    // with two leading spaces, and only the no-metadata path
+                    // below used to drop them. Keeping them left the opcode
+                    // word inside `rest` (`"  call void @f(..)"` parsed as
+                    // call-type `call`), which made void calls bind bogus
+                    // `let`s and poisoned store op types.
+                    return text[..i].trim().trim_end_matches(',');
                 }
             }
             _ => {}
@@ -283,7 +289,7 @@ fn split_operands(s: &str) -> Vec<String> {
 }
 
 /// Parse one `type value` operand (`i32 %x`, `i32 4`, `ptr @g`, ...).
-fn parse_typed_operand(s: &str) -> (ValTy, Operand) {
+pub(crate) fn parse_typed_operand(s: &str) -> (ValTy, Operand) {
     let s = s.trim();
     // `label %bb_x` form.
     if let Some(rest) = s.strip_prefix("label ") {
@@ -382,7 +388,10 @@ fn parse_value(insn: &Insn) -> Value {
     // Opaque asm calls parse like normal calls (keeping the callee) and get
     // flagged below; dropping them to void loses the name (`_()`).
     let (name, mut rest) = split_result(&insn.text);
-    // Drop the opcode word: rest starts with it (`add i32 ...`).
+    // Drop the opcode word: rest starts with it (`add i32 ...`). Trim any
+    // leading whitespace the dump's instruction indentation left behind so
+    // the first token is the opcode, not an empty string.
+    rest = rest.trim_start();
     if let Some(sp) = rest.find([' ', '\t']) {
         let (op, tail) = (&rest[..sp], rest[sp..].trim());
         if op == insn.opcode || insn.opcode.ends_with(op) {
@@ -390,7 +399,22 @@ fn parse_value(insn: &Insn) -> Value {
         }
     }
     let mut v = Value {
-        name: if name.is_empty() { insn.result.clone() } else { name },
+        // The dump writes `ValueName()` for the result slot: unnamed void
+        // instructions come through as `<badref>`, and unnamed values keep
+        // their `%` sigil. Normalize both to a usable name (or empty for
+        // void) so every void instruction doesn't share one `<badref>` key.
+        name: {
+            if !name.is_empty() {
+                name
+            } else {
+                let raw = insn.result.trim().trim_start_matches('%');
+                if raw.is_empty() || raw == "-" || raw.starts_with('<') {
+                    String::new()
+                } else {
+                    raw.to_string()
+                }
+            }
+        },
         opcode: insn.opcode.clone(),
         ty: ValTy::default(),
         op_ty: ValTy::default(),
@@ -422,7 +446,7 @@ fn parse_value(insn: &Insn) -> Value {
 
 /// `insertvalue <agg-ty> <agg>, <elt-ty> <elt>, <idx>, ...`: keep the
 /// aggregate and element operands plus the index path in flags.
-fn parse_insert(rest: &str, v: &mut Value) {
+pub(crate) fn parse_insert(rest: &str, v: &mut Value) {
     let parts = split_operands(rest);
     if parts.len() < 2 {
         parse_generic(rest, v);
@@ -443,7 +467,7 @@ fn parse_insert(rest: &str, v: &mut Value) {
     }
 }
 
-fn take_flags(rest: &mut &str, v: &mut Value) {
+pub(crate) fn take_flags(rest: &mut &str, v: &mut Value) {
     const FLAGS: &[&str] = &[
         "nuw", "nsw", "exact", "inbounds", "nneg", "fast", "nnan", "ninf", "nsz", "arcp",
         "contract", "afn", "reassoc", "volatile", "atomic", "unordered", "monotonic",
@@ -465,7 +489,7 @@ fn take_flags(rest: &mut &str, v: &mut Value) {
     }
 }
 
-fn parse_generic(rest: &str, v: &mut Value) {
+pub(crate) fn parse_generic(rest: &str, v: &mut Value) {
     let mut rest = rest;
     take_flags(&mut rest, v);
     // Leading result type (`add i32 %a, %b`, `fadd float ...`).
@@ -548,7 +572,7 @@ fn parse_alloca(rest: &str, v: &mut Value) {
     }
 }
 
-fn parse_cmp(rest: &str, v: &mut Value) {
+pub(crate) fn parse_cmp(rest: &str, v: &mut Value) {
     let mut rest = rest;
     take_flags(&mut rest, v);
     // Predicate first (`eq`, `slt`, `olt`, ...).
@@ -567,7 +591,7 @@ fn parse_cmp(rest: &str, v: &mut Value) {
     }
 }
 
-fn parse_select(rest: &str, v: &mut Value) {
+pub(crate) fn parse_select(rest: &str, v: &mut Value) {
     let mut rest = rest;
     take_flags(&mut rest, v);
     let parts = split_operands(rest);
@@ -581,7 +605,7 @@ fn parse_select(rest: &str, v: &mut Value) {
     }
 }
 
-fn parse_gep(rest: &str, v: &mut Value) {
+pub(crate) fn parse_gep(rest: &str, v: &mut Value) {
     let mut rest = rest;
     take_flags(&mut rest, v);
     // `getelementptr [4 x i32], ptr %p, i32 0, i32 %i`.
@@ -664,7 +688,10 @@ fn parse_call(rest: &str, v: &mut Value) {
             let callee = head[at + 1..].trim().trim_matches('"').to_string();
             v.callee = Some(callee);
             v.callee_indirect = false;
-            v.ty = ValTy::parse(head[..at].trim().rsplit([' ', '\t']).next_back().unwrap_or("i32"));
+            // Return type: last token before the callee (`next_back` on
+            // `rsplit` returns the FIRST split, not the last — this used to
+            // read `call`/`tail`/`noundef` as the type and broke voidness).
+            v.ty = ValTy::parse(head[..at].trim().rsplit([' ', '\t']).next().unwrap_or("i32"));
         } else if let Some(pct) = head.rfind('%') {
             v.callee = Some(unquote_ssa(head[pct + 1..].trim()));
             v.callee_indirect = true;
