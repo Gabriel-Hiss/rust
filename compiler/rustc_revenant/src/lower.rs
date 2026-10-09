@@ -74,12 +74,10 @@ fn fn_sig(func: &Func, types: &mut dyn TypeBuilder, di: &FuncDiSig<'_>) -> ast::
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            let name = p
-                .di_name
-                .as_deref()
-                .or(p.name.as_deref())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("arg{i}"));
+            // Canonical `argN` names: the body builder maps both the
+            // positional `%N` reference and the IR name to the same ident,
+            // so bodies resolve params instead of emitting bare `aN`.
+            let name = format!("arg{i}");
             let local_di = func
                 .locals
                 .iter()

@@ -47,13 +47,9 @@ impl Names {
             taken: FxHashSet::default(),
         };
         for (i, p) in func.params.iter().enumerate() {
-            let base = p
-                .di_name
-                .as_deref()
-                .or(p.name.as_deref())
-                .map(sanitize_owned)
-                .filter(|s| !s.is_empty() && s != "_")
-                .unwrap_or_else(|| format!("a{}", i + 1));
+            // Canonical `argN`, matching the signature the lowering core
+            // emits: positional `%N` and IR-name operands resolve to it.
+            let base = format!("arg{i}");
             let fresh = n.fresh(&base);
             // Map both the positional `%<i>` reference and the LLVM IR name
             // (when present) to the same emitted ident, so `%x` operands in
@@ -62,7 +58,11 @@ impl Names {
             if let Some(ir_name) = p.name.as_deref() {
                 n.ssa.insert(ir_name.to_string(), fresh.clone());
             }
+            if let Some(di_name) = p.di_name.as_deref() {
+                n.ssa.insert(di_name.to_string(), fresh.clone());
+            }
             n.params.push(fresh);
+            let _ = p;
         }
         for l in &func.locals {
             // When the alloca's DI name matches a parameter's name, the slot
@@ -365,7 +365,16 @@ impl<'a> ExprCx<'a> {
             Operand::Null => self.null_expr(want_ty),
             Operand::Global(g) => self.global_ref(g),
             Operand::Label(l) => self.path(&sanitize_owned(l)),
-            Operand::Other(s) => self.path(&sanitize_owned(s)),
+            // `Other` covers textual leftovers: resolve through the SSA
+            // table first so names like `tmp` (from `%tmp`) bind, and
+            // only fall back to a sanitized path otherwise.
+            Operand::Other(s) => {
+                let t = s.trim().trim_start_matches('%');
+                if let Some(resolved) = self.names.ssa.get(t).cloned() {
+                    return self.path(&resolved);
+                }
+                self.path(&sanitize_owned(s))
+            }
         }
     }
 
@@ -557,6 +566,24 @@ impl<'a> ExprCx<'a> {
         dummy_expr_kind(ast::ExprKind::Binary(rustc_span::dummy_spanned(kind), l, r))
     }
 
+    /// Wrap shift/bitwise binary expressions in parens so an enclosing
+    /// comparison prints with its intended grouping.
+    fn paren_binary(&self, e: Box<ast::Expr>) -> Box<ast::Expr> {
+        match &e.kind {
+            ast::ExprKind::Binary(sp, _, _) => match sp.node {
+                ast::BinOpKind::Shl
+                | ast::BinOpKind::Shr
+                | ast::BinOpKind::BitAnd
+                | ast::BinOpKind::BitOr
+                | ast::BinOpKind::BitXor => {
+                    dummy_expr_kind(ast::ExprKind::Paren(e))
+                }
+                _ => e,
+            },
+            _ => e,
+        }
+    }
+
     fn mask_neg_lit(
         &mut self,
         e: Box<ast::Expr>,
@@ -611,9 +638,12 @@ impl<'a> ExprCx<'a> {
         let r = self.operand(&ops[1], &v.op_ty);
         let l = self.mask_neg_lit(l, &ops[0], &v.op_ty);
         let r = self.mask_neg_lit(r, &ops[1], &v.op_ty);
+        // Rust parses `a << b | c < k` as a generic-arg error: parenthesize
+        // bitwise/shift operands so comparisons keep their meaning.
+        let l = self.paren_binary(l);
+        let r = self.paren_binary(r);
         self.binary(kind, l, r)
     }
-
     fn cast_expr(&mut self, v: &Value) -> Box<ast::Expr> {
         let ops = v.operands.clone();
         if ops.is_empty() {

@@ -210,6 +210,9 @@ impl<'a> FlowCx<'a> {
             _ => (None, None),
         };
         self.emitted.insert(bi);
+        // Header's own instructions define values the arms use: bind them
+        // before the `if` so `tmp_N`/`v_` names resolve.
+        self.emit_block_body(bi, out, None);
         let mut then_stmts = Vec::new();
         if let Some(tb) = then_bi {
             self.emit_block_body(tb, &mut then_stmts, None);
@@ -254,10 +257,14 @@ impl<'a> FlowCx<'a> {
         }
         // General loop: header condition for `while`/`for`, body-first for
         // `dowhile` (emitted as `loop` with the exit check at the bottom).
+        // Header's own definitions feed the body: bind them before the loop.
         let cond = term
             .as_ref()
             .and_then(|t| t.cond.clone())
             .map(|c| self.expr.condition(&c));
+        if kind != "dowhile" {
+            self.emit_block_body(bi, out, None);
+        }
         let mut body_s = Vec::new();
         if kind == "dowhile" {
             self.emit_block_body(bi, &mut body_s, None);
@@ -300,6 +307,8 @@ impl<'a> FlowCx<'a> {
             .map(|c| self.expr.operand(&c, &term.cond_ty))
             .unwrap_or_else(|| self.expr.zero_expr(&ValTy::parse("i32")));
         self.emitted.insert(bi);
+        // Header definitions feed the arms: bind them before the `match`.
+        self.emit_block_body(bi, out, None);
         let mut targets = self.region_targets(region, bi);
         if targets.is_empty() {
             targets = term.succs.clone();
@@ -400,7 +409,8 @@ impl<'a> FlowCx<'a> {
             .unwrap_or_else(|| self.expr.condition(&Operand::Bool(true)));
         let (t_bi, f_bi) = (term.succs[0], term.succs[1]);
         self.emitted.insert(bi);
-        // Merge = successor shared by both arms, or the fallthrough.
+        // Header definitions feed the arms: bind them before the `if`.
+        self.emit_block_body(bi, out, None);
         let merge = self
             .succs
             .get(t_bi)
@@ -452,7 +462,10 @@ impl<'a> FlowCx<'a> {
             None => return,
         };
         let values = self.expr.values.per_block.get(bi).cloned().unwrap_or_default();
-        // Bind multi-use / impure SSA values first (`let` prelude).
+        // Bind multi-use / impure SSA values first (`let` prelude), so every
+        // later `tmp_N`/`v_` reference resolves. Loads, calls, and other
+        // impure values always bind: their inline form (`unsafe { .. }`)
+        // cannot be referenced without a name.
         for name in &values {
             if self.defined.contains(name) {
                 continue;
@@ -463,7 +476,6 @@ impl<'a> FlowCx<'a> {
                 continue;
             }
             let vname = v.name.clone();
-            let ident = self.expr.names.ssa(&vname);
             match v.opcode.as_str() {
                 "alloca" => {
                     // Local declarations are emitted before block instructions.
@@ -474,15 +486,19 @@ impl<'a> FlowCx<'a> {
                 "store" if self.store_targets_alias(&v) => {
                     self.defined.insert(name.clone());
                 }
-                "store" => out.push(self.expr.store_stmt(&v)),
+                "store" => {
+                    out.push(self.expr.store_stmt(&v));
+                    self.defined.insert(name.clone());
+                }
                 "call" if v.ty.is_void => {
+                    // Void calls bind no name: emit the effect only, so no
+                    // `v__badref_` ident is ever minted for them.
                     let e = self.expr.call_expr(&v);
                     out.push(semi(self.expr.wrap_unsafe_expr(e, &v)));
                     self.defined.insert(name.clone());
-                    // Void calls still bind `_` so later refs resolve.
-                    let _ = ident;
                 }
                 _ => {
+                    let ident = self.resolve_ssa(&vname);
                     let e = self.expr.value_expr(&v);
                     let e = self.expr.wrap_unsafe_expr(e, &v);
                     // `let` type comes from the parsed result type via a
@@ -515,11 +531,11 @@ impl<'a> FlowCx<'a> {
                 ))));
             }
             "unreachable" | "resume" => {
+                // `std::process::abort()`: the `unreachable!` macro is not
+                // in scope for generated code, a bare path does not resolve.
+                let abort = self.expr.path_expr(&["std", "process", "abort"]);
                 out.push(dummy_stmt(ast::StmtKind::Semi(dummy_expr_kind(
-                    ast::ExprKind::Call(
-                        self.expr.path("unreachable"),
-                        ThinVec::new(),
-                    ),
+                    ast::ExprKind::Call(abort, ThinVec::new()),
                 ))));
             }
             "br" if term.cond.is_none() && term.succs.len() == 1 => {
@@ -558,11 +574,9 @@ impl<'a> FlowCx<'a> {
                 ))));
             }
             "unreachable" | "resume" => {
+                let abort = self.expr.path_expr(&["std", "process", "abort"]);
                 out.push(dummy_stmt(ast::StmtKind::Semi(dummy_expr_kind(
-                    ast::ExprKind::Call(
-                        self.expr.path("unreachable"),
-                        ThinVec::new(),
-                    ),
+                    ast::ExprKind::Call(abort, ThinVec::new()),
                 ))));
             }
             _ => {}
@@ -721,6 +735,27 @@ impl<'a> FlowCx<'a> {
         self.succs.get(bi)?.iter().find(|s| self.preds.get(**s).is_some_and(|p| p.len() > 1)).copied()
     }
 
+    /// Resolve an SSA operand name to its emitted ident: params (positional
+    /// `%N`, IR name, or DI name) and locals/aliases first, else the fresh
+    /// `v_`/`tmp` name from the body table.
+    fn resolve_ssa(&mut self, name: &str) -> String {
+        if let Ok(idx) = name.parse::<usize>() {
+            if let Some(p) = self.expr.names.param(idx).map(str::to_string) {
+                return p;
+            }
+        }
+        if let Some(alias) = self.expr.names.aliases.get(name).cloned() {
+            return alias;
+        }
+        if let Some(local) = self.expr.names.locals.get(name).cloned() {
+            return local;
+        }
+        if let Some(s) = self.expr.names.ssa.get(name).cloned() {
+            return s;
+        }
+        self.expr.names.ssa(name)
+    }
+
     // -- bindings --------------------------------------------------------------
 
     fn let_mut(&mut self, name: &str, ty: ast::Ty, init: Box<ast::Expr>) -> ast::Stmt {
@@ -852,7 +887,7 @@ impl<'a> FlowCx<'a> {
     fn unreachable_arm(&mut self) -> ast::Arm {
         let pat = self.wild_pat();
         let call = dummy_expr_kind(ast::ExprKind::Call(
-            self.expr.path("unreachable"),
+            self.expr.path_expr(&["std", "process", "abort"]),
             ThinVec::new(),
         ));
         self.arm_with(pat, call)
@@ -1153,15 +1188,34 @@ fn count_ssa_uses(func: &Func, values: &Values) -> FxHashSet<String> {
         }
     }
     // Definitions count as one use already; multi-use means 3+ mentions
-    // (def + 2 uses) or any use of an impure value.
+    // (def + 2 uses) or any use of an impure value. Values used in a
+    // different block than their definition always bind: the inline form
+    // cannot cross block (hence scope) boundaries.
+    let mut def_block: FxHashMap<String, usize> = FxHashMap::default();
+    for (bi, names) in values.per_block.iter().enumerate() {
+        for n in names {
+            def_block.insert(n.clone(), bi);
+        }
+    }
+    let mut cross_block: FxHashSet<String> = FxHashSet::default();
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for insn in &block.insns {
+            for tok in ssa_refs_in(&insn.text) {
+                if def_block.get(&tok).is_some_and(|d| *d != bi) {
+                    cross_block.insert(tok);
+                }
+            }
+        }
+    }
     counts
         .into_iter()
         .filter(|(name, c)| {
-            *c >= 3 || values.lookup(name).is_some_and(|v| !is_inlineable(v))
+            *c >= 3
+                || cross_block.contains(name)
+                || values.lookup(name).is_some_and(|v| !is_inlineable(v))
         })
         .map(|(n, _)| n)
         .collect()
-}
 
 /// `%name` tokens referenced (not defined) in a printed instruction.
 fn ssa_refs_in(text: &str) -> Vec<String> {
