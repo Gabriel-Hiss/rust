@@ -693,6 +693,25 @@ impl<'a> ExprCx<'a> {
         if ops.is_empty() {
             return self.zero_expr(&v.ty);
         }
+        // GEPs off a frame-pointer load read the `frame` local directly:
+        // the base `%N = load %v_frame` has no Rust binding of its own.
+        if let Operand::Ssa(base) = &ops[0] {
+            if self.is_frame_load(base) {
+                if let Some(local) = self.names.locals.get("v_frame").cloned() {
+                    let mut out = self.path(&local);
+                    let mut idx = 1;
+                    if ops.len() > 2 && is_zero_operand(&ops[1]) {
+                        idx = 2;
+                    }
+                    for op in ops.iter().skip(idx) {
+                        let off = self.operand(&op.clone(), &ValTy::parse("i64"));
+                        let off = self.cast_usize(off);
+                        out = self.method_call(out, "wrapping_add", vec![off]);
+                    }
+                    return out;
+                }
+            }
+        }
         let mut base = self.operand(&ops[0].clone(), &ValTy::parse("ptr"));
         let mut idx = 1;
         if ops.len() > 2 && is_zero_operand(&ops[1]) {
@@ -706,20 +725,34 @@ impl<'a> ExprCx<'a> {
         base
     }
 
+    /// True when `%name` is a `load %v_frame` result (a frame-pointer copy
+    /// with no Rust binding of its own).
+    fn is_frame_load(&self, name: &str) -> bool {
+        self.values.lookup(name).is_some_and(|v| {
+            v.opcode == "load"
+                && v.operands.first().is_some_and(|o| matches!(o, Operand::Ssa(s) if s == "v_frame"))
+        })
+    }
+
     fn load_expr(&mut self, v: &Value) -> Box<ast::Expr> {
         let ops = v.operands.clone();
         if ops.is_empty() {
             return self.zero_expr(&v.ty);
         }
         // Alloca-backed sources (locals the name table maps) read the slot
-        // directly, never `*slot`.
+        // directly, never `*slot`. The frame pointer is one: `%v_frame`
+        // loads read the `frame` local ident, never a `v_frame_1` temporary.
         if let Operand::Ssa(src) = &ops[0] {
             if self.names.locals.contains_key(src) || self.names.aliased(src) {
                 let name = src.clone();
                 return self.ssa_ref(&name);
             }
+            if src == "v_frame" {
+                if let Some(local) = self.names.locals.get("v_frame").cloned() {
+                    return self.path(&local);
+                }
+            }
         }
-        let ptr = self.operand(&ops[0].clone(), &ValTy::parse("ptr"));
         // The IR's opaque pointer may be a field address or an integer
         // absolute VA. Cast it to the load's result type before dereferencing.
         let ptr = dummy_expr_kind(ast::ExprKind::Cast(

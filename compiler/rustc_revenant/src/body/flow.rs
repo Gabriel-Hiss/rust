@@ -505,6 +505,12 @@ impl<'a> FlowCx<'a> {
                 "store" if self.store_targets_frame_gep(&v) => {
                     self.defined.insert(name.clone());
                 }
+                // Frame-pointer copies (`%N = load %v_frame`) have no
+                // binding: GEPs read `frame` directly, so mark defined
+                // without emitting a `let`.
+                "load" if self.is_frame_ptr_load(&v) => {
+                    self.defined.insert(name.clone());
+                }
                 "store" => {
                     out.push(self.expr.store_stmt(&v));
                     self.defined.insert(name.clone());
@@ -696,6 +702,14 @@ impl<'a> FlowCx<'a> {
         }
     }
 
+    /// True when `%N = load %v_frame` (a frame-pointer copy with no Rust
+    /// binding; GEPs read `frame` directly).
+    fn is_frame_ptr_load(&self, v: &crate::body::values::Value) -> bool {
+        v.opcode == "load"
+            && v.operands.first().is_some_and(|o| {
+                matches!(o, crate::body::values::Operand::Ssa(s) if s == "v_frame")
+            })
+    }
     /// Map spill allocas to their stored source: for each local whose only
     /// store is `store <src>, <alloca>` and whose uses are all `load`s,
     /// record `alloca -> src` in the name table and mark the store
