@@ -11,10 +11,7 @@
 //! - [`lower`]: IR -> `ast::Crate` lowering driven by the builders.
 //! - [`driver`]: entry point called from `rustc_driver_impl`.
 //!
-//! `types/` is owned by MuseRustcTypes and `body/` by MuseRustcBody; until
-//! their implementations land, this crate compiles against the stubs in those
-//! modules.
-// Temporary lint allowances until the Rust body builder finishes landing.
+// Temporary lint allowances while the frontend builders settle.
 #![allow(dead_code, unused)]
 #![allow(rustc::default_hash_types, rustc::potential_query_instability)]
 
