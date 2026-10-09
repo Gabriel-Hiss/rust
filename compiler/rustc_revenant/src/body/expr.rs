@@ -697,19 +697,20 @@ impl<'a> ExprCx<'a> {
         // the base `%N = load %v_frame` has no Rust binding of its own.
         if let Operand::Ssa(base) = &ops[0] {
             if self.is_frame_load(base) {
-                if let Some(local) = self.names.locals.get("v_frame").cloned() {
-                    let mut out = self.path(&local);
-                    let mut idx = 1;
-                    if ops.len() > 2 && is_zero_operand(&ops[1]) {
-                        idx = 2;
-                    }
-                    for op in ops.iter().skip(idx) {
-                        let off = self.operand(&op.clone(), &ValTy::parse("i64"));
-                        let off = self.cast_usize(off);
-                        out = self.method_call(out, "wrapping_add", vec![off]);
-                    }
-                    return out;
+                // The `%N = load %v_frame` copy is elided by the flow pass;
+                // resolve through ssa_ref so the base prints as the `frame`
+                // local ident, never `v_frame`.
+                let mut out = self.ssa_ref("v_frame");
+                let mut idx = 1;
+                if ops.len() > 2 && is_zero_operand(&ops[1]) {
+                    idx = 2;
                 }
+                for op in ops.iter().skip(idx) {
+                    let off = self.operand(&op.clone(), &ValTy::parse("i64"));
+                    let off = self.cast_usize(off);
+                    out = self.method_call(out, "wrapping_add", vec![off]);
+                }
+                return out;
             }
         }
         let mut base = self.operand(&ops[0].clone(), &ValTy::parse("ptr"));
