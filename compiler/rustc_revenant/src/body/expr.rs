@@ -1,0 +1,1041 @@
+//! SSA value -> `rustc_ast` expression lowering (ports `crates/emit-rust`).
+//!
+//! Rules carried over:
+//! - integer `+`/`-`/`*` render as `wrapping_*` method calls so fixed-width
+//!   arithmetic wraps like the machine code;
+//! - integer conditions coerce with `!= 0`;
+//! - raw-pointer derefs, stores, indirect calls and foreign calls sit inside
+//!   `unsafe` blocks;
+//! - pointer arithmetic renders as `wrapping_add`/`wrapping_sub` with
+//!   `as usize` offsets;
+//! - negative literals against unsigned siblings render masked.
+
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+
+use rustc_ast::ast::{self, DUMMY_NODE_ID};
+use rustc_ast::token;
+use rustc_span::{DUMMY_SP, Ident, Symbol, kw, sym};
+use thin_vec::ThinVec;
+
+use crate::ir::{Func, Insn};
+use crate::traits::TypeBuilder;
+
+use super::values::{Operand, ValTy, Value, Values, parse_value_for_stmt};
+use super::{dummy_block, dummy_expr_kind, dummy_stmt};
+
+/// Names the body assigns to SSA values, params and locals.
+pub(crate) struct Names {
+    /// SSA name (without `%`) -> emitted ident.
+    pub(crate) ssa: FxHashMap<String, String>,
+    /// param index -> emitted ident.
+    pub(crate) params: Vec<String>,
+    /// local (alloca) name -> emitted ident.
+    pub(crate) locals: FxHashMap<String, String>,
+    taken: FxHashSet<String>,
+}
+
+impl Names {
+    pub(crate) fn new(func: &Func) -> Names {
+        let mut n = Names {
+            ssa: FxHashMap::default(),
+            params: Vec::new(),
+            locals: FxHashMap::default(),
+            taken: FxHashSet::default(),
+        };
+        for (i, p) in func.params.iter().enumerate() {
+            let base = p
+                .di_name
+                .as_deref()
+                .or(p.name.as_deref())
+                .map(sanitize_owned)
+                .filter(|s| !s.is_empty() && s != "_")
+                .unwrap_or_else(|| format!("a{}", i + 1));
+            let fresh = n.fresh(&base);
+            // Map both the positional `%<i>` reference and the LLVM IR name
+            // (when present) to the same emitted ident, so `%x` operands in
+            // the body resolve to the `fn` parameter instead of a fresh `v_`.
+            n.ssa.insert(format!("{i}"), fresh.clone());
+            if let Some(ir_name) = p.name.as_deref() {
+                n.ssa.insert(ir_name.to_string(), fresh.clone());
+            }
+            n.params.push(fresh);
+        }
+        for l in &func.locals {
+            let base = l
+                .di_name
+                .as_deref()
+                .map(sanitize_owned)
+                .filter(|s| !s.is_empty() && s != "_")
+                .unwrap_or_else(|| sanitize_owned(&l.name));
+            let base = if base.is_empty() { "v".to_string() } else { base };
+            let fresh = n.fresh(&base);
+            n.locals.insert(l.name.clone(), fresh);
+        }
+        n
+    }
+
+    pub(crate) fn fresh(&mut self, base: &str) -> String {
+        let mut base = sanitize_owned(base);
+        if base.is_empty() {
+            base = "v".to_string();
+        }
+        // Keywords get a trailing underscore (matches lower::sanitize_ident).
+        if is_keyword(&base) {
+            base.push('_');
+        }
+        if !self.taken.contains(&base) {
+            self.taken.insert(base.clone());
+            return base;
+        }
+        let mut i = 1u32;
+        loop {
+            let cand = format!("{base}_{i}");
+            if !self.taken.contains(&cand) {
+                self.taken.insert(cand.clone());
+                return cand;
+            }
+            i += 1;
+        }
+    }
+
+    /// Emitted ident for an SSA value, allocating `v_<name>` on first use.
+    pub(crate) fn ssa(&mut self, name: &str) -> String {
+        if name.starts_with("__rv_") {
+            return self.fresh("tmp");
+        }
+        if let Some(s) = self.ssa.get(name) {
+            return s.clone();
+        }
+        // Numeric/empty names cannot become idents directly: give them a
+        // numbered temporary instead of `v_0` (which collides with the
+        // positional-param mapping).
+        let base = sanitize_owned(name);
+        let s = if name.parse::<u64>().is_ok() || base.trim_matches('_').is_empty() {
+            self.fresh("tmp")
+        } else {
+            self.fresh(&format!("v_{base}"))
+        };
+        self.ssa.insert(name.to_string(), s.clone());
+        s
+    }
+
+    pub(crate) fn param(&self, idx: usize) -> Option<&str> {
+        self.params.get(idx).map(String::as_str)
+    }
+}
+
+pub(crate) fn sanitize_owned(s: &str) -> String {
+    let mut o: String = s
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if o.is_empty() {
+        o = "_".to_string();
+    }
+    if o.starts_with(|c: char| c.is_ascii_digit()) {
+        o.insert(0, '_');
+    }
+    o
+}
+
+
+fn is_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn" | "else"
+            | "enum" | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let"
+            | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "self"
+            | "Self" | "static" | "struct" | "super" | "trait" | "true" | "try" | "type"
+            | "unsafe" | "use" | "where" | "while" | "yield" | "gen"
+    )
+}
+
+/// Expression lowering context. `types` provides `let` types; integer type
+/// knowledge comes from the parsed operand types in [`Values`].
+pub(crate) struct ExprCx<'a> {
+    pub(crate) values: Values,
+    pub(crate) names: Names,
+    pub(crate) types: &'a mut dyn TypeBuilder,
+    /// Extern callee names seen so far (drives `unsafe` for foreign calls).
+    pub(crate) externs: FxHashSet<String>,
+    /// Normalized enum item name from the function's return DI composite
+    /// (e.g. `Result_i64__i64_`); `insertvalue` tags build its variants.
+    pub(crate) enum_ret: Option<String>,
+    cache: FxHashMap<String, ast::ExprKind>,
+    active: FxHashSet<String>,
+}
+
+impl<'a> ExprCx<'a> {
+    pub(crate) fn for_func(func: &Func, types: &'a mut dyn TypeBuilder) -> ExprCx<'a> {
+        let mut externs = FxHashSet::default();
+        for b in &func.blocks {
+            for insn in &b.insns {
+                if insn.opcode == "call" {
+                    let t = insn.text.trim();
+                    if let Some(at) = t.find('@') {
+                        let name: String = t[at + 1..]
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                            .collect();
+                        if !name.is_empty() && !name.starts_with("llvm.") {
+                            externs.insert(sanitize_owned(&name));
+                        }
+                    }
+                }
+            }
+        }
+        ExprCx {
+            values: Values::build(func),
+            names: Names::new(func),
+            types,
+            externs,
+            enum_ret: enum_ret_of(func),
+            cache: FxHashMap::default(),
+            active: FxHashSet::default(),
+        }
+    }
+
+    pub(crate) fn standalone(types: &'a mut dyn TypeBuilder) -> ExprCx<'a> {
+        ExprCx {
+            values: Values::default(),
+            names: Names {
+                ssa: FxHashMap::default(),
+                params: Vec::new(),
+                locals: FxHashMap::default(),
+                taken: FxHashSet::default(),
+            },
+            types,
+            externs: FxHashSet::default(),
+            enum_ret: None,
+            cache: FxHashMap::default(),
+            active: FxHashSet::default(),
+        }
+    }
+
+
+    /// Lower one instruction as a statement (the `insn()` trait helper).
+    pub(crate) fn lower_insn_as_stmt(&mut self, insn: &Insn) -> Option<ast::Stmt> {
+        match insn.opcode.as_str() {
+            "store" => {
+                let v = parse_value_for_stmt(insn);
+                Some(self.store_stmt(&v))
+            }
+            "call" => {
+                let v = parse_value_for_stmt(insn);
+                let e = self.call_expr(&v);
+                Some(semi(self.wrap_unsafe_expr(e, &v)))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn ident(&self, name: &str) -> Ident {
+        Ident::new(Symbol::intern(name), DUMMY_SP)
+    }
+
+    pub(crate) fn ident_sym(&self, name: rustc_span::Symbol) -> Ident {
+        Ident::new(name, DUMMY_SP)
+    }
+
+    pub(crate) fn path(&self, name: &str) -> Box<ast::Expr> {
+        dummy_expr_kind(ast::ExprKind::Path(None, ast::Path::from_ident(self.ident(name))))
+    }
+
+    fn int_lit(&self, text: &str) -> Box<ast::Expr> {
+        let (digits, neg) = match text.strip_prefix('-') {
+            Some(rest) => (rest, true),
+            None => (text, false),
+        };
+        let val: u128 = if let Some(h) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+            u128::from_str_radix(h, 16).unwrap_or(0)
+        } else if let Some(h) = digits.strip_prefix("0b") {
+            u128::from_str_radix(h, 2).unwrap_or(0)
+        } else if let Some(h) = digits.strip_prefix("0o") {
+            u128::from_str_radix(h, 8).unwrap_or(0)
+        } else {
+            digits.parse::<u128>().unwrap_or(0)
+        };
+        let val = if neg { 0u128.wrapping_sub(val) } else { val };
+        // Unsuffixed so the literal adapts to its context.
+        dummy_expr_kind(ast::ExprKind::Lit(token::Lit::new(
+            token::LitKind::Integer,
+            Symbol::intern(&format!("{val}")),
+            None,
+        )))
+    }
+
+    fn int_lit_suffixed(&self, val: u128, suffix: rustc_span::Symbol) -> Box<ast::Expr> {
+        dummy_expr_kind(ast::ExprKind::Lit(token::Lit::new(
+            token::LitKind::Integer,
+            Symbol::intern(&format!("{val}")),
+            Some(suffix),
+        )))
+    }
+
+    fn float_lit(&self, text: &str) -> Box<ast::Expr> {
+        dummy_expr_kind(ast::ExprKind::Lit(token::Lit::new(
+            token::LitKind::Float,
+            Symbol::intern(text),
+            None,
+        )))
+    }
+
+    fn bool_lit(&self, b: bool) -> Box<ast::Expr> {
+        dummy_expr_kind(ast::ExprKind::Lit(token::Lit::new(
+            token::LitKind::Bool,
+            if b { kw::True } else { kw::False },
+            None,
+        )))
+    }
+
+    /// Lower an operand to an expression.
+    pub(crate) fn operand(&mut self, op: &Operand, want_ty: &ValTy) -> Box<ast::Expr> {
+        match op {
+            Operand::Ssa(name) => self.ssa_ref(name),
+            Operand::Int(text) => self.int_lit(text),
+            Operand::Float(text) => self.float_lit(text),
+            Operand::Bool(b) => self.bool_lit(*b),
+            Operand::Null => self.null_expr(want_ty),
+            Operand::Global(g) => self.global_ref(g),
+            Operand::Label(l) => self.path(&sanitize_owned(l)),
+            Operand::Other(s) => self.path(&sanitize_owned(s)),
+        }
+    }
+
+    fn ssa_ref(&mut self, name: &str) -> Box<ast::Expr> {
+        // Function arguments print as `%0`, `%1`, ... when nameless.
+        if let Ok(idx) = name.parse::<usize>() {
+            if let Some(p) = self.names.param(idx).map(str::to_string) {
+                return self.path(&p);
+            }
+        }
+        let ident = self.names.ssa(name);
+        if self.active.contains(name) {
+            return self.path(&ident);
+        }
+        if let Some(kind) = self.cache.get(name).cloned() {
+            return dummy_expr_kind(kind);
+        }
+        if let Some(v) = self.values.lookup(name).cloned() {
+            if is_pure_value(&v) {
+                self.active.insert(name.to_string());
+                let e = self.value_expr(&v);
+                self.active.remove(name);
+                let kind = e.kind.clone();
+                self.cache.insert(name.to_string(), kind.clone());
+                return dummy_expr_kind(kind);
+            }
+        }
+        self.path(&ident)
+    }
+
+    fn null_expr(&mut self, want_ty: &ValTy) -> Box<ast::Expr> {
+        if want_ty.is_ptr {
+            return dummy_expr_kind(ast::ExprKind::Call(
+                self.path_expr(&["std", "ptr", "null_mut"]),
+                ThinVec::new(),
+            ));
+        }
+        self.int_lit("0")
+    }
+
+    fn global_ref(&mut self, g: &str) -> Box<ast::Expr> {
+        // `g_<va>` globals render as usize-typed addresses.
+        if let Some(va) = g.strip_prefix("g_") {
+            let va = va.trim_matches('"');
+            if let Ok(v) = u64::from_str_radix(va.trim_start_matches("0x"), 16) {
+                return self.int_lit_suffixed(v as u128, sym::usize);
+            }
+            return self.int_lit_suffixed(0, sym::usize);
+        }
+        self.path(&sanitize_owned(g))
+    }
+
+    pub(crate) fn path_expr(&mut self, segs: &[&str]) -> Box<ast::Expr> {
+        let segments: ThinVec<ast::PathSegment> =
+            segs.iter().map(|s| ast::PathSegment::from_ident(self.ident(s))).collect();
+        dummy_expr_kind(ast::ExprKind::Path(None, ast::Path { span: DUMMY_SP, segments }))
+    }
+    /// Public integer literal (used by the flow pass for zero inits).
+    pub(crate) fn int_lit_pub(&self, text: &str) -> Box<ast::Expr> {
+        self.int_lit(text)
+    }
+
+    /// Public float literal.
+    pub(crate) fn float_lit_pub(&self, text: &str) -> Box<ast::Expr> {
+        self.float_lit(text)
+    }
+
+    /// Public bool literal.
+    pub(crate) fn bool_lit_pub(&self, b: bool) -> Box<ast::Expr> {
+        self.bool_lit(b)
+    }
+
+
+    /// Lower a parsed value to an expression (pure inline path).
+    pub(crate) fn value_expr(&mut self, v: &Value) -> Box<ast::Expr> {
+        match v.opcode.as_str() {
+            "add" | "sub" | "mul" | "shl" | "lshr" | "ashr" | "and" | "or" | "xor"
+            | "udiv" | "sdiv" | "urem" | "srem" | "fadd" | "fsub" | "fmul" | "fdiv"
+            | "frem" | "fneg" => self.bin_expr(v),
+            "icmp" | "fcmp" => self.cmp_expr(v),
+            "trunc" | "zext" | "sext" | "fptrunc" | "fpext" | "fptoui" | "fptosi"
+            | "uitofp" | "sitofp" | "ptrtoint" | "inttoptr" | "bitcast" | "addrspacecast" => {
+                self.cast_expr(v)
+            }
+            "select" => self.select_expr(v),
+            "phi" => self.phi_expr(v),
+            "getelementptr" => self.gep_expr(v),
+            "load" => self.load_expr(v),
+            "call" => self.call_expr(v),
+            "insertvalue" | "insertelement" => self.insert_expr(v),
+            "extractvalue" | "extractelement" => self.extract_expr(v),
+            _ => {
+                if v.operands.is_empty() {
+                    return self.zero_expr(&v.ty);
+                }
+                for op in &v.operands {
+                    if let Operand::Ssa(name) = op {
+                        let name = name.clone();
+                        return self.ssa_ref(&name);
+                    }
+                }
+                self.zero_expr(&v.ty)
+            }
+        }
+    }
+
+    fn bin_expr(&mut self, v: &Value) -> Box<ast::Expr> {
+        let ops: Vec<Operand> = v.operands.clone();
+        if v.opcode == "fneg" {
+            if let Some(first) = ops.first() {
+                let x = self.operand(&first.clone(), &v.op_ty);
+                return dummy_expr_kind(ast::ExprKind::Unary(ast::UnOp::Neg, x));
+            }
+            return self.zero_expr(&v.ty);
+        }
+        if ops.len() < 2 {
+            if let Some(first) = ops.first() {
+                let f = first.clone();
+                return self.operand(&f, &v.op_ty);
+            }
+            return self.zero_expr(&v.ty);
+        }
+        if v.op_ty.is_ptr && (v.opcode == "add" || v.opcode == "sub") {
+            return self.ptr_arith(v, &ops);
+        }
+        let (op, a, b) = (v.opcode.clone(), ops[0].clone(), ops[1].clone());
+        match op.as_str() {
+            "add" | "sub" | "mul" => {
+                if let Some(method) = wrapping_method(&op, &v.op_ty) {
+                    let l = self.operand(&a, &v.op_ty);
+                    let r = self.operand(&b, &v.op_ty);
+                    return self.method_call(l, &method, vec![r]);
+                }
+                self.plain_bin(&op, a, b, v)
+            }
+            _ => self.plain_bin(&op, a, b, v),
+        }
+    }
+
+    fn plain_bin(&mut self, op: &str, a: Operand, b: Operand, v: &Value) -> Box<ast::Expr> {
+        let kind = match op {
+            "add" | "fadd" => ast::BinOpKind::Add,
+            "sub" | "fsub" => ast::BinOpKind::Sub,
+            "mul" | "fmul" => ast::BinOpKind::Mul,
+            "udiv" | "sdiv" | "fdiv" => ast::BinOpKind::Div,
+            "urem" | "srem" | "frem" => ast::BinOpKind::Rem,
+            "shl" => ast::BinOpKind::Shl,
+            "lshr" | "ashr" => ast::BinOpKind::Shr,
+            "and" => ast::BinOpKind::BitAnd,
+            "or" => ast::BinOpKind::BitOr,
+            "xor" => ast::BinOpKind::BitXor,
+            _ => ast::BinOpKind::Add,
+        };
+        // `x + -k` prints as `x - k`.
+        if op == "add" {
+            if let Operand::Int(text) = &b {
+                if text.starts_with('-') {
+                    let neg = Operand::Int(text[1..].to_string());
+                    let l = self.operand(&a, &v.op_ty);
+                    let r = self.operand(&neg, &v.op_ty);
+                    return self.binary(ast::BinOpKind::Sub, l, r);
+                }
+            }
+        }
+        let l = self.operand(&a, &v.op_ty);
+        let r = self.operand(&b, &v.op_ty);
+        let l = self.mask_neg_lit(l, &a, &v.op_ty);
+        let r = self.mask_neg_lit(r, &b, &v.op_ty);
+        self.binary(kind, l, r)
+    }
+
+    fn binary(
+        &mut self,
+        kind: ast::BinOpKind,
+        l: Box<ast::Expr>,
+        r: Box<ast::Expr>,
+    ) -> Box<ast::Expr> {
+        dummy_expr_kind(ast::ExprKind::Binary(rustc_span::dummy_spanned(kind), l, r))
+    }
+
+    fn mask_neg_lit(
+        &mut self,
+        e: Box<ast::Expr>,
+        op: &Operand,
+        sibling_ty: &ValTy,
+    ) -> Box<ast::Expr> {
+        let bits = match sibling_ty.int_bits {
+            Some(b) if b > 1 => snap_bits(b),
+            _ => return e,
+        };
+        if let Operand::Int(text) = op {
+            if text.starts_with('-') {
+                let mag: u128 = text[1..].parse::<u128>().unwrap_or(0);
+                let mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                let masked = 0u128.wrapping_sub(mag) & mask;
+                let suffix = match bits {
+                    8 => sym::u8,
+                    16 => sym::u16,
+                    32 => sym::u32,
+                    64 => sym::u64,
+                    _ => sym::u128,
+                };
+                return self.int_lit_suffixed(masked, suffix);
+            }
+        }
+        e
+    }
+
+    fn cmp_expr(&mut self, v: &Value) -> Box<ast::Expr> {
+        let pred = v.flags.first().cloned().unwrap_or_default();
+        // `true`/`false` predicates (from `icmp` constant folding) first.
+        if pred == "true" {
+            return self.bool_lit(true);
+        }
+        if pred == "false" {
+            return self.bool_lit(false);
+        }
+        let kind = match pred.as_str() {
+            "eq" | "oeq" | "ueq" => ast::BinOpKind::Eq,
+            "ne" | "one" | "une" => ast::BinOpKind::Ne,
+            "slt" | "ult" | "olt" | "uno" => ast::BinOpKind::Lt,
+            "sle" | "ule" | "ole" => ast::BinOpKind::Le,
+            "sgt" | "ugt" | "ogt" => ast::BinOpKind::Gt,
+            "sge" | "uge" | "oge" => ast::BinOpKind::Ge,
+            _ => ast::BinOpKind::Eq,
+        };
+        let ops = v.operands.clone();
+        if ops.len() < 2 {
+            return self.bool_lit(false);
+        }
+        let l = self.operand(&ops[0], &v.op_ty);
+        let r = self.operand(&ops[1], &v.op_ty);
+        let l = self.mask_neg_lit(l, &ops[0], &v.op_ty);
+        let r = self.mask_neg_lit(r, &ops[1], &v.op_ty);
+        self.binary(kind, l, r)
+    }
+
+    fn cast_expr(&mut self, v: &Value) -> Box<ast::Expr> {
+        let ops = v.operands.clone();
+        if ops.is_empty() {
+            return self.zero_expr(&v.ty);
+        }
+        let inner = self.operand(&ops[0].clone(), &v.op_ty);
+        let ty = self.scalar_ty(&v.ty);
+        dummy_expr_kind(ast::ExprKind::Cast(inner, Box::new(ty)))
+    }
+
+    fn select_expr(&mut self, v: &Value) -> Box<ast::Expr> {
+        let ops = v.operands.clone();
+        if ops.len() < 3 {
+            return self.zero_expr(&v.ty);
+        }
+        let c = self.condition(&ops[0]);
+        let t = self.operand(&ops[1].clone(), &v.ty);
+        let f = self.operand(&ops[2].clone(), &v.ty);
+        let then = dummy_block(vec![dummy_stmt(ast::StmtKind::Expr(t))]);
+        let els = dummy_expr_kind(ast::ExprKind::Block(
+            dummy_block(vec![dummy_stmt(ast::StmtKind::Expr(f))]),
+            None,
+        ));
+        dummy_expr_kind(ast::ExprKind::If(c, then, Some(els)))
+    }
+
+    fn phi_expr(&mut self, v: &Value) -> Box<ast::Expr> {
+        // Lowered properly by the flow pass (block args); the inline fallback
+        // references the first incoming value.
+        if let Some(first) = v.operands.first().cloned() {
+            return self.operand(&first, &v.op_ty);
+        }
+        self.zero_expr(&v.ty)
+    }
+
+    fn gep_expr(&mut self, v: &Value) -> Box<ast::Expr> {
+        let ops = v.operands.clone();
+        if ops.is_empty() {
+            return self.zero_expr(&v.ty);
+        }
+        let mut base = self.operand(&ops[0].clone(), &ValTy::parse("ptr"));
+        let mut idx = 1;
+        if ops.len() > 2 && is_zero_operand(&ops[1]) {
+            idx = 2;
+        }
+        for op in ops.iter().skip(idx) {
+            let off = self.operand(&op.clone(), &ValTy::parse("i64"));
+            let off = self.cast_usize(off);
+            base = self.method_call(base, "wrapping_add", vec![off]);
+        }
+        base
+    }
+
+    fn load_expr(&mut self, v: &Value) -> Box<ast::Expr> {
+        let ops = v.operands.clone();
+        if ops.is_empty() {
+            return self.zero_expr(&v.ty);
+        }
+        let ptr = self.operand(&ops[0].clone(), &ValTy::parse("ptr"));
+        let deref = dummy_expr_kind(ast::ExprKind::Unary(ast::UnOp::Deref, ptr));
+        self.wrap_unsafe_expr(deref, v)
+    }
+
+    pub(crate) fn call_expr(&mut self, v: &Value) -> Box<ast::Expr> {
+        let args: Vec<Box<ast::Expr>> =
+            v.operands.iter().map(|o| self.operand(o, &ValTy::default())).collect();
+        let callee = v.callee.clone().unwrap_or_default();
+        if v.callee_indirect {
+            let ptr = self.ssa_ref(&callee);
+            let call =
+                dummy_expr_kind(ast::ExprKind::Call(ptr, args.into_iter().collect()));
+            return self.wrap_unsafe_expr(call, v);
+        }
+        let name = sanitize_owned(&callee);
+        if callee.starts_with("llvm.") {
+            return self.intrinsic(&callee, args, v);
+        }
+        let f = self.path(&name);
+        let call = dummy_expr_kind(ast::ExprKind::Call(f, args.into_iter().collect()));
+        if self.externs.contains(&name) {
+            return self.wrap_unsafe_expr(call, v);
+        }
+        call
+    }
+
+    fn intrinsic(&mut self, name: &str, args: Vec<Box<ast::Expr>>, v: &Value) -> Box<ast::Expr> {
+        // `llvm.smin/smax/umin/umax.*` -> `.min()` / `.max()`.
+        if (name.starts_with("llvm.smin.")
+            || name.starts_with("llvm.smax.")
+            || name.starts_with("llvm.umin.")
+            || name.starts_with("llvm.umax."))
+            && args.len() == 2
+        {
+            let m =
+                if name.contains("smin") || name.contains("umin") { "min" } else { "max" };
+            let mut it = args.into_iter();
+            let l = it.next().unwrap();
+            let r = it.next().unwrap();
+            return self.method_call(l, m, vec![r]);
+        }
+        if (name.starts_with("llvm.ctpop.")
+            || name.starts_with("llvm.ctlz.")
+            || name.starts_with("llvm.cttz."))
+            && !args.is_empty()
+        {
+            let m = if name.contains("ctpop") {
+                "count_ones"
+            } else if name.contains("ctlz") {
+                "leading_zeros"
+            } else {
+                "trailing_zeros"
+            };
+            let mut it = args.into_iter();
+            let l = it.next().unwrap();
+            return self.method_call(l, m, vec![]);
+        }
+        if name.starts_with("llvm.bswap.") && !args.is_empty() {
+            let mut it = args.into_iter();
+            let l = it.next().unwrap();
+            return self.method_call(l, "swap_bytes", vec![]);
+        }
+        if name.starts_with("llvm.memcpy.") || name.starts_with("llvm.memmove.") {
+            if args.len() >= 3 {
+                let mut it = args.into_iter();
+                let dst = it.next().unwrap();
+                let src = it.next().unwrap();
+                let len = it.next().unwrap();
+                let len = self.cast_usize(len);
+                // `std::ptr::copy_nonoverlapping(src, dst, len)`.
+                let f = self.path_expr(&["std", "ptr", "copy_nonoverlapping"]);
+                let call = dummy_expr_kind(ast::ExprKind::Call(
+                    f,
+                    [src, dst, len].into_iter().collect(),
+                ));
+                return self.wrap_unsafe_expr(call, v);
+            }
+            return self.zero_expr(&v.ty);
+        }
+        if name.starts_with("llvm.memset.") && !args.is_empty() {
+            if args.len() >= 3 {
+                let mut it = args.into_iter();
+                let dst = it.next().unwrap();
+                let val = it.next().unwrap();
+                let len = it.next().unwrap();
+                let len = self.cast_usize(len);
+                let f = self.path_expr(&["std", "ptr", "write_bytes"]);
+                let call = dummy_expr_kind(ast::ExprKind::Call(
+                    f,
+                    [dst, val, len].into_iter().collect(),
+                ));
+                return self.wrap_unsafe_expr(call, v);
+            }
+            return self.zero_expr(&v.ty);
+        }
+        if name.starts_with("llvm.trap") || name.starts_with("llvm.debugtrap") {
+            let f = self.path_expr(&["std", "process", "abort"]);
+            return dummy_expr_kind(ast::ExprKind::Call(f, ThinVec::new()));
+        }
+        // Unknown intrinsic: zero of the result type.
+        self.zero_expr(&v.ty)
+    }
+
+    fn extract_expr(&mut self, v: &Value) -> Box<ast::Expr> {
+        if let Some(Operand::Ssa(name)) = v.operands.first() {
+            let name = name.clone();
+            return self.ssa_ref(&name);
+        }
+        self.zero_expr(&v.ty)
+    }
+
+    /// `insertvalue` builds an aggregate from an element. When the function
+    /// returns a recovered enum and the base aggregate carries its tag
+    /// (`{ i64 0, ... }` / `{ i64 1, ... }`), emit the variant constructor
+    /// (`Type::Ok(payload)` / `Type::Err(payload)` by tag); otherwise lower
+    /// to the inserted element itself (base is usually `undef`).
+    fn insert_expr(&mut self, v: &Value) -> Box<ast::Expr> {
+        if v.operands.len() >= 2 {
+            let elt = v.operands[1].clone();
+            let payload = self.operand(&elt, &v.op_ty);
+            if let Some(item) = self.enum_ret.clone() {
+                if let Some(tag) = insert_tag(&v.operands[0]) {
+                    // Ask the type builder first (knows registered shapes);
+                    // fall back to the conventional Ok/Err mapping.
+                    let variant = self
+                        .types
+                        .enum_ctor(&item, tag as i128)
+                        .map(|(_, variant)| variant)
+                        .unwrap_or_else(|| {
+                            if tag == 0 { "Ok".to_string() } else { "Err".to_string() }
+                        });
+                    let f = self.path_expr(&[&item, &variant]);
+                    return dummy_expr_kind(ast::ExprKind::Call(f, [payload].into_iter().collect()));
+                }
+            }
+            return payload;
+        }
+        self.extract_expr(v)
+    }
+
+    fn ptr_arith(&mut self, v: &Value, ops: &[Operand]) -> Box<ast::Expr> {
+        let base = self.operand(&ops[0].clone(), &ValTy::parse("ptr"));
+        let off = self.operand(&ops[1].clone(), &ValTy::parse("i64"));
+        let off = self.cast_usize(off);
+        let m = if v.opcode == "sub" { "wrapping_sub" } else { "wrapping_add" };
+        self.method_call(base, m, vec![off])
+    }
+
+    pub(crate) fn method_call(
+        &mut self,
+        recv: Box<ast::Expr>,
+        method: &str,
+        args: Vec<Box<ast::Expr>>,
+    ) -> Box<ast::Expr> {
+        dummy_expr_kind(ast::ExprKind::MethodCall(Box::new(ast::MethodCall {
+            seg: ast::PathSegment::from_ident(self.ident(method)),
+            receiver: recv,
+            args: args.into_iter().collect(),
+            span: DUMMY_SP,
+        })))
+    }
+
+    fn cast_usize(&mut self, e: Box<ast::Expr>) -> Box<ast::Expr> {
+        dummy_expr_kind(ast::ExprKind::Cast(e, Box::new(self.usize_ty())))
+    }
+
+    pub(crate) fn usize_ty(&mut self) -> ast::Ty {
+        ast::Ty {
+            id: DUMMY_NODE_ID,
+            kind: ast::TyKind::Path(None, ast::Path::from_ident(self.ident_sym(sym::usize))),
+            span: DUMMY_SP,
+        }
+    }
+
+    fn scalar_ty(&mut self, ty: &ValTy) -> ast::Ty {
+        if ty.is_bool {
+            return self.named_ty("bool");
+        }
+        if ty.is_ptr {
+            // Casts to pointer go through `*mut u8` (element type is unknown
+            // at this layer; the types module refines locals).
+            let inner = self.named_ty("u8");
+            return ast::Ty {
+                id: DUMMY_NODE_ID,
+                kind: ast::TyKind::Ptr(Box::new(inner), ast::Mutability::Mut),
+                span: DUMMY_SP,
+            };
+        }
+        if ty.is_float {
+            return self.named_ty("f64");
+        }
+        let name = match ty.int_bits.map(snap_bits) {
+            Some(1) => "bool",
+            Some(8) => "u8",
+            Some(16) => "u16",
+            Some(32) => "u32",
+            Some(64) => "u64",
+            Some(128) => "u128",
+            _ => "u64",
+        };
+        self.named_ty(name)
+    }
+
+    fn named_ty(&mut self, name: &str) -> ast::Ty {
+        ast::Ty {
+            id: DUMMY_NODE_ID,
+            kind: ast::TyKind::Path(None, ast::Path::from_ident(self.ident(name))),
+            span: DUMMY_SP,
+        }
+    }
+
+    /// Zero value of a type (for stubbed temporaries and void slots).
+    pub(crate) fn zero_expr(&mut self, ty: &ValTy) -> Box<ast::Expr> {
+        if ty.is_bool {
+            return self.bool_lit(false);
+        }
+        if ty.is_float {
+            return self.float_lit("0.0");
+        }
+        if ty.is_ptr {
+            return dummy_expr_kind(ast::ExprKind::Call(
+                self.path_expr(&["std", "ptr", "null_mut"]),
+                ThinVec::new(),
+            ));
+        }
+        self.int_lit("0")
+    }
+
+    /// String global as a pointer (`"<s>".as_ptr() as *mut u8`). Byte-string
+    /// literals cannot go through `token::Lit` (no `ByteStr` variant there),
+    /// so plain string literals carry the bytes; non-UTF8 degrades to null.
+    pub(crate) fn str_ptr_expr(&mut self, s: &str) -> Box<ast::Expr> {
+        let Ok(s) = std::str::from_utf8(s.as_bytes()).map(str::to_string) else {
+            return self.null_expr(&ValTy::parse("ptr"));
+        };
+        let lit = dummy_expr_kind(ast::ExprKind::Lit(token::Lit::new(
+            token::LitKind::Str,
+            Symbol::intern(&s),
+            None,
+        )));
+        let as_ptr = self.method_call(lit, "as_ptr", vec![]);
+        dummy_expr_kind(ast::ExprKind::Cast(
+            as_ptr,
+            Box::new(ast::Ty {
+                id: DUMMY_NODE_ID,
+                kind: ast::TyKind::Ptr(Box::new(self.named_ty("u8")), ast::Mutability::Mut),
+                span: DUMMY_SP,
+            }),
+        ))
+    }
+
+    /// Bool-coerced condition (`%c` -> `%c != 0` unless already bool).
+    pub(crate) fn condition(&mut self, op: &Operand) -> Box<ast::Expr> {
+        match op {
+            Operand::Bool(b) => return self.bool_lit(*b),
+            Operand::Ssa(name) => {
+                let is_bool = self
+                    .values
+                    .lookup(name)
+                    .is_some_and(|v| v.ty.is_bool || v.opcode == "icmp" || v.opcode == "fcmp");
+                if is_bool {
+                    let name = name.clone();
+                    return self.ssa_ref(&name);
+                }
+            }
+            _ => {}
+        }
+        let e = self.operand(&op.clone(), &ValTy::parse("i32"));
+        self.binary(ast::BinOpKind::Ne, e, self.int_lit("0"))
+    }
+
+    /// Wrap in `unsafe { .. }` when the expression does raw-pointer work or
+    /// calls a foreign function.
+    pub(crate) fn wrap_unsafe_expr(&mut self, e: Box<ast::Expr>, v: &Value) -> Box<ast::Expr> {
+        if !self.value_needs_unsafe(v) {
+            return e;
+        }
+        make_unsafe(e)
+    }
+
+    fn value_needs_unsafe(&self, v: &Value) -> bool {
+        match v.opcode.as_str() {
+            "load" | "store" | "atomicrmw" | "cmpxchg" => true,
+            "call" => {
+                if v.callee_indirect {
+                    return true;
+                }
+                match v.callee.as_deref() {
+                    Some(c) if c.starts_with("llvm.") => false,
+                    Some(c) => self.externs.contains(&sanitize_owned(c)),
+                    None => true,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// `*p = v;` statement for a parsed store.
+    pub(crate) fn store_stmt(&mut self, v: &Value) -> ast::Stmt {
+        let ops = v.operands.clone();
+        if ops.len() < 2 {
+            return dummy_stmt(ast::StmtKind::Semi(self.zero_expr(&v.ty)));
+        }
+        // `store <val>, <ptr>`: value first, pointer second.
+        let val = self.operand(&ops[0].clone(), &v.op_ty);
+        let ptr = self.operand(&ops[1].clone(), &ValTy::parse("ptr"));
+        let deref = dummy_expr_kind(ast::ExprKind::Unary(ast::UnOp::Deref, ptr));
+        let assign = dummy_expr_kind(ast::ExprKind::Assign(deref, val, DUMMY_SP));
+        let block = dummy_block(vec![dummy_stmt(ast::StmtKind::Semi(assign))]);
+        let unsafe_blk = make_unsafe(dummy_expr_kind(ast::ExprKind::Block(block, None)));
+        dummy_stmt(ast::StmtKind::Expr(unsafe_blk))
+    }
+}
+/// Normalized enum item name from the function's return DI composite, when
+/// the return type is a recovered enum (e.g. `Result<i64, i64>`). Uses the
+/// same normalization as `types::type_name` so constructor paths match the
+/// emitted item; falls back to the raw last-`::`-segment sanitization.
+fn enum_ret_of(func: &Func) -> Option<String> {
+    let name = match &func.di_sig {
+        crate::ir::DiTy::Subroutine { types } => match types.first() {
+            Some(crate::ir::DiTy::Composite { name, .. }) => name.clone(),
+            // DITypeRefArray convention puts `None` first for void; an enum
+            // return still lands at element 0 as a composite.
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if name.is_empty() {
+        return None;
+    }
+    // Mirror types::type_name: strip LLVM prefixes, keep last :: segment.
+    let base = name
+        .strip_prefix("struct.")
+        .or_else(|| name.strip_prefix("union."))
+        .or_else(|| name.strip_prefix("enum."))
+        .or_else(|| name.strip_prefix("class."))
+        .unwrap_or(&name);
+    let base = base.rsplit("::").next().unwrap_or(base);
+    let mut o: String = base
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if o.is_empty() {
+        return None;
+    }
+    if o.starts_with(|c: char| c.is_ascii_digit()) {
+        o.insert(0, '_');
+    }
+    Some(o)
+}
+
+/// Tag carried by an `insertvalue` base aggregate (`{ i64 0, ... }`).
+/// The base parses as `Other` (aggregate literal); read its leading integer.
+fn insert_tag(base: &Operand) -> Option<i64> {
+    let text = match base {
+        Operand::Other(t) => t.trim(),
+        Operand::Int(t) => return t.parse::<i64>().ok(),
+        _ => return None,
+    };
+    let inner = text.strip_prefix('{')?.split('}').next()?;
+    let first = inner.split(',').next()?.trim();
+    // `i64 0` or bare `0`.
+    let digits = first.split_whitespace().next_back()?;
+    digits.parse::<i64>().ok()
+}
+fn is_pure_value(v: &Value) -> bool {
+    matches!(
+        v.opcode.as_str(),
+        "add" | "sub" | "mul" | "shl" | "lshr" | "ashr" | "and" | "or" | "xor" | "udiv"
+            | "sdiv" | "urem" | "srem" | "fadd" | "fsub" | "fmul" | "fdiv" | "frem" | "fneg"
+            | "trunc" | "zext" | "sext" | "fptrunc" | "fpext" | "fptoui" | "fptosi" | "uitofp"
+            | "sitofp" | "ptrtoint" | "inttoptr" | "bitcast" | "icmp" | "fcmp" | "select"
+            | "getelementptr" | "extractvalue" | "extractelement" | "phi"
+    ) && !v.opaque
+}
+
+fn is_zero_operand(op: &Operand) -> bool {
+    matches!(op, Operand::Int(t) if t.trim() == "0")
+}
+
+fn wrapping_method(op: &str, ty: &ValTy) -> Option<String> {
+    let bits = ty.int_bits?;
+    if bits <= 1 {
+        return None;
+    }
+    match op {
+        "add" => Some("wrapping_add".to_string()),
+        "sub" => Some("wrapping_sub".to_string()),
+        "mul" => Some("wrapping_mul".to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn snap_bits(bits: u32) -> u32 {
+    match bits {
+        0..=8 => 8,
+        9..=16 => 16,
+        17..=32 => 32,
+        33..=64 => 64,
+        _ => 128,
+    }
+}
+
+pub(crate) fn semi(e: Box<ast::Expr>) -> ast::Stmt {
+    dummy_stmt(ast::StmtKind::Semi(e))
+}
+
+pub(crate) fn make_unsafe(e: Box<ast::Expr>) -> Box<ast::Expr> {
+    match e.kind {
+        ast::ExprKind::Block(block, label) => Box::new(ast::Expr {
+            id: e.id,
+            kind: ast::ExprKind::Block(
+                Box::new(ast::Block {
+                    stmts: block.stmts,
+                    id: block.id,
+                    rules: ast::BlockCheckMode::Unsafe(ast::UnsafeSource::CompilerGenerated),
+                    span: block.span,
+                }),
+                label,
+            ),
+            span: e.span,
+            attrs: e.attrs,
+            tokens: e.tokens,
+        }),
+        _ => {
+            let block = dummy_block(vec![dummy_stmt(ast::StmtKind::Expr(e))]);
+            Box::new(ast::Expr {
+                id: DUMMY_NODE_ID,
+                kind: ast::ExprKind::Block(
+                    Box::new(ast::Block {
+                        stmts: block.stmts,
+                        id: block.id,
+                        rules: ast::BlockCheckMode::Unsafe(ast::UnsafeSource::CompilerGenerated),
+                        span: block.span,
+                    }),
+                    None,
+                ),
+                span: DUMMY_SP,
+                attrs: ast::AttrVec::new(),
+                tokens: None,
+            })
+        }
+    }
+}
