@@ -1216,6 +1216,7 @@ fn count_ssa_uses(func: &Func, values: &Values) -> FxHashSet<String> {
         })
         .map(|(n, _)| n)
         .collect()
+}
 
 /// `%name` tokens referenced (not defined) in a printed instruction.
 fn ssa_refs_in(text: &str) -> Vec<String> {
