@@ -105,8 +105,22 @@ impl<'a> FlowCx<'a> {
                 .get(&local.name)
                 .cloned()
                 .unwrap_or_else(|| sanitize_owned(&local.name));
-            let ty = self.expr.types.ty(&local.ty, &local.di_ty);
-            let zero = self.zero_for_local(&local.ty);
+            let dynamic_alloca = self.expr.values.lookup(&local.name).is_some_and(|v| {
+                v.opcode == "alloca"
+                    && v.operands
+                        .iter()
+                        .any(|op| matches!(op, crate::body::values::Operand::Ssa(_)))
+            });
+            let ty = if matches!(local.ty, crate::ir::Ty::Array(..)) || dynamic_alloca {
+                self.expr.types.ty(&crate::ir::Ty::Ptr(0), &crate::ir::DiTy::None)
+            } else {
+                self.expr.types.ty(&local.ty, &local.di_ty)
+            };
+            let zero = if dynamic_alloca {
+                self.zero_for_local(&crate::ir::Ty::Ptr(0))
+            } else {
+                self.zero_for_local(&local.ty)
+            };
             stmts.push(self.let_mut(&ident, ty, zero));
         }
         // Params that look like escaping allocas are already bindings; nothing

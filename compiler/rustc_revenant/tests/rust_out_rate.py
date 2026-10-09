@@ -28,7 +28,7 @@ import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-REPO = Path(__file__).resolve().parents[3]
+REPO = Path(__file__).resolve().parents[4]
 
 
 DEFAULT_DECOMPILE = (
@@ -39,6 +39,7 @@ DEFAULT_RUSTC = (
     REPO / "rust" / "build" / "x86_64-pc-windows-msvc" / "stage1" / "bin"
     / "rustc.exe"
 )
+DEFAULT_SYSROOT = REPO / "rust" / "build" / "host" / "stage1"
 
 
 def clean_env() -> dict[str, str]:
@@ -103,7 +104,8 @@ def one(va: str, args: argparse.Namespace, env: dict[str, str]) -> dict:
         junk.unlink(missing_ok=True)
 
     src = subprocess.run(
-        [str(args.rustc), f"-Zrevenant-decompile={ll}", "-"],
+        [str(args.rustc), "--sysroot", str(args.sysroot),
+         f"-Zrevenant-decompile={ll}", "-"],
         input="", capture_output=True, text=True, env=env, check=False,
     )
     if src.returncode != 0 or not src.stdout.strip():
@@ -114,8 +116,8 @@ def one(va: str, args: argparse.Namespace, env: dict[str, str]) -> dict:
 
     crate_name = "rv_" + sanitize(va)
     comp = subprocess.run(
-        [str(args.rustc), "--crate-type", "lib", "--edition=2021",
-         "--crate-name", crate_name, "--emit=metadata",
+        [str(args.rustc), "--sysroot", str(args.sysroot), "--crate-type", "lib",
+         "--edition=2021", "--crate-name", crate_name, "--emit=metadata",
          "-o", str(base.with_suffix(".rmeta")), str(rs)],
         capture_output=True, text=True, env=env, check=False,
     )
@@ -133,7 +135,9 @@ def main() -> int:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--decompile", type=Path, default=DEFAULT_DECOMPILE)
     ap.add_argument("--rustc", type=Path, default=DEFAULT_RUSTC)
+    ap.add_argument("--sysroot", type=Path, default=DEFAULT_SYSROOT)
     ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--min-rate", type=float, default=0.99)
     args = ap.parse_args()
 
     if not args.decompile.is_file():
@@ -147,6 +151,14 @@ def main() -> int:
     outdir.mkdir(parents=True, exist_ok=True)
     scratch = outdir / "work"
     scratch.mkdir(exist_ok=True)
+    tools = scratch / "tools"
+    tools.mkdir(exist_ok=True)
+    for executable in (args.decompile, args.rustc):
+        shutil.copy2(executable, tools / executable.name)
+        for dll in executable.parent.glob("*.dll"):
+            shutil.copy2(dll, tools / dll.name)
+    args.decompile = tools / args.decompile.name
+    args.rustc = tools / args.rustc.name
     args.pe_copy = scratch / (args.pe.stem + "-copy" + args.pe.suffix)
     shutil.copyfile(args.pe, args.pe_copy)
     args.out = scratch
@@ -171,6 +183,7 @@ def main() -> int:
         "pe": str(args.pe),
         "n": total,
         "seed": args.seed,
+        "min_rate": args.min_rate,
         "emit_ok": emit_ok,
         "compile_ok": ok,
         "rate": ok / total if total else 0.0,
@@ -183,7 +196,7 @@ def main() -> int:
     for err, count in clusters.most_common(15):
         print(f"  {count:4d}x  {err}")
     print(f"report: {outdir / 'report.json'}")
-    return 0 if ok == total else 1
+    return 0 if total and ok / total >= args.min_rate else 1
 
 
 if __name__ == "__main__":

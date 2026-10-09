@@ -317,7 +317,24 @@ fn split_ty_val(s: &str) -> Option<usize> {
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
-            b'(' | b'[' | b'<' | b'{' => depth += 1,
+            b'(' if depth == 0 => {
+                let prefix = s[..i].trim_end();
+                let opcode = prefix.rsplit([' ', '\t']).next().unwrap_or("");
+                let opcode = if opcode == "inbounds" || opcode == "nuw" || opcode == "nsw" {
+                    prefix[..prefix.rfind([' ', '\t']).unwrap_or(0)]
+                        .rsplit([' ', '\t'])
+                        .next()
+                        .unwrap_or("")
+                } else {
+                    opcode
+                };
+                if is_const_expr_opcode(opcode) {
+                    return prefix.rfind([' ', '\t']).map(|sp| sp + 1);
+                }
+                depth += 1;
+            }
+            b'(' => depth += 1,
+            b'[' | b'<' | b'{' => depth += 1,
             b')' | b']' | b'>' | b'}' if depth > 0 => depth -= 1,
             b' ' | b'\t' if depth == 0 => last_space = Some(i),
             b'%' | b'@' if depth == 0 => {
@@ -334,6 +351,44 @@ fn split_ty_val(s: &str) -> Option<usize> {
     }
     // No sigil: `i32 4`, `i1 true`, `ptr null`.
     last_space.map(|sp| sp + 1)
+}
+fn is_const_expr_opcode(opcode: &str) -> bool {
+    matches!(
+        opcode,
+        "getelementptr"
+            | "ptrtoint"
+            | "inttoptr"
+            | "bitcast"
+            | "addrspacecast"
+            | "trunc"
+            | "zext"
+            | "sext"
+            | "fptrunc"
+            | "fpext"
+            | "fptoui"
+            | "fptosi"
+            | "uitofp"
+            | "sitofp"
+            | "icmp"
+            | "fcmp"
+            | "select"
+            | "extractvalue"
+            | "insertvalue"
+            | "splat"
+            | "add"
+            | "sub"
+            | "mul"
+            | "and"
+            | "or"
+            | "xor"
+            | "shl"
+            | "lshr"
+            | "ashr"
+            | "udiv"
+            | "sdiv"
+            | "urem"
+            | "srem"
+    )
 }
 
 fn ssa_or_bare(s: &str) -> String {
@@ -431,17 +486,33 @@ fn parse_value(insn: &Insn) -> Value {
         "getelementptr" => parse_gep(rest, &mut v),
         "icmp" | "fcmp" => parse_cmp(rest, &mut v),
         "select" => parse_select(rest, &mut v),
-        "load" | "atomicrmw" | "cmpxchg" => parse_typed_first(rest, &mut v),
+        "load" => parse_typed_first(rest, &mut v),
+        "atomicrmw" => parse_atomicrmw(rest, &mut v),
+        "cmpxchg" => parse_typed_first(rest, &mut v),
         "store" => parse_store(rest, &mut v),
         "alloca" => parse_alloca(rest, &mut v),
         "extractvalue" | "extractelement" => parse_generic(rest, &mut v),
         "insertvalue" | "insertelement" | "shufflevector" => parse_insert(rest, &mut v),
+        "ptrtoint" | "inttoptr" | "bitcast" | "trunc" | "zext" | "sext"
+        | "fptoui" | "fptosi" | "uitofp" | "sitofp" | "fptrunc" | "fpext"
+        | "addrspacecast" => parse_cast(rest, &mut v),
         _ => parse_generic(rest, &mut v),
     }
     if insn.text.contains("revenant.asm") {
         v.opaque = true;
     }
     v
+}
+
+/// Parse `cast <source-ty> <source> to <result-ty>`.
+pub(crate) fn parse_cast(rest: &str, v: &mut Value) {
+    let Some((source, result)) = rest.rsplit_once(" to ") else {
+        return;
+    };
+    let (source_ty, operand) = parse_typed_operand(source);
+    v.op_ty = source_ty;
+    v.operands.push(operand);
+    v.ty = ValTy::parse(result);
 }
 
 /// `insertvalue <agg-ty> <agg>, <elt-ty> <elt>, <idx>, ...`: keep the
@@ -510,6 +581,31 @@ pub(crate) fn parse_generic(rest: &str, v: &mut Value) {
         v.operands.push(op);
     }
     // Unary ops (`fneg float %x`) parse the same way.
+}
+
+fn parse_atomicrmw(rest: &str, v: &mut Value) {
+    let Some((_, rest)) = rest.trim_start().split_once(char::is_whitespace) else {
+        return;
+    };
+    let parts = split_operands(rest);
+    if parts.len() < 2 {
+        return;
+    }
+    let (_, ptr) = parse_typed_operand(&parts[0]);
+    let mut value = parts[1].trim();
+    if let Some((head, order)) = value.rsplit_once(char::is_whitespace) {
+        if matches!(
+            order.trim(),
+            "unordered" | "monotonic" | "acquire" | "release" | "acq_rel" | "seq_cst"
+        ) {
+            value = head.trim_end();
+        }
+    }
+    let (ty, value) = parse_typed_operand(value);
+    v.ty = ty.clone();
+    v.op_ty = ty;
+    v.operands.push(ptr);
+    v.operands.push(value);
 }
 
 fn parse_typed_first(rest: &str, v: &mut Value) {
@@ -695,7 +791,7 @@ fn parse_call(rest: &str, v: &mut Value) {
         } else if let Some(pct) = head.rfind('%') {
             v.callee = Some(unquote_ssa(head[pct + 1..].trim()));
             v.callee_indirect = true;
-            v.ty = ValTy::parse("i32");
+            v.ty = ValTy::parse(head[..pct].trim().rsplit([' ', '\t']).next().unwrap_or("i32"));
         } else {
             // Intrinsic without sigil? treat whole head as opaque.
             v.opaque = true;

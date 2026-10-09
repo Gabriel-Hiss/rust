@@ -20,7 +20,7 @@ use thin_vec::ThinVec;
 use crate::ir::{Func, Insn};
 use crate::traits::TypeBuilder;
 
-use super::values::{Operand, ValTy, Value, Values, parse_value_for_stmt};
+use super::values::{Operand, ValTy, Value, Values, parse_typed_operand, parse_value_for_stmt};
 use super::{dummy_block, dummy_expr_kind, dummy_stmt};
 
 /// Names the body assigns to SSA values, params and locals.
@@ -243,6 +243,9 @@ pub(crate) struct ExprCx<'a> {
     pub(crate) bound: FxHashSet<String>,
     cache: FxHashMap<String, ast::ExprKind>,
     active: FxHashSet<String>,
+    /// IR storage types for alloca-backed names, used to coerce stores to the
+    /// binding type when LLVM writes through an opaque pointer.
+    local_tys: FxHashMap<String, (crate::ir::Ty, crate::ir::DiTy)>,
 }
 
 impl<'a> ExprCx<'a> {
@@ -274,6 +277,11 @@ impl<'a> ExprCx<'a> {
             bound: FxHashSet::default(),
             cache: FxHashMap::default(),
             active: FxHashSet::default(),
+            local_tys: func
+                .locals
+                .iter()
+                .map(|l| (l.name.clone(), (l.ty.clone(), l.di_ty.clone())))
+                .collect(),
         }
     }
 
@@ -294,6 +302,7 @@ impl<'a> ExprCx<'a> {
             bound: FxHashSet::default(),
             cache: FxHashMap::default(),
             active: FxHashSet::default(),
+            local_tys: FxHashMap::default(),
         }
     }
 
@@ -340,8 +349,11 @@ impl<'a> ExprCx<'a> {
         } else {
             digits.parse::<u128>().unwrap_or(0)
         };
-        let val = if neg { 0u128.wrapping_sub(val) } else { val };
-        // Unsuffixed so the literal adapts to its context.
+        if neg {
+            let lit = self.int_lit_suffixed(val, sym::i128);
+            let neg = dummy_expr_kind(ast::ExprKind::Unary(ast::UnOp::Neg, lit));
+            return dummy_expr_kind(ast::ExprKind::Paren(neg));
+        }
         dummy_expr_kind(ast::ExprKind::Lit(token::Lit::new(
             token::LitKind::Integer,
             Symbol::intern(&format!("{val}")),
@@ -377,7 +389,18 @@ impl<'a> ExprCx<'a> {
     pub(crate) fn operand(&mut self, op: &Operand, want_ty: &ValTy) -> Box<ast::Expr> {
         match op {
             Operand::Ssa(name) => self.ssa_ref(name),
-            Operand::Int(text) => self.int_lit(text),
+            Operand::Int(text) if want_ty.is_bool => {
+                self.bool_lit(text.trim_start_matches('-') != "0")
+            }
+            Operand::Int(text) => {
+                let value = self.int_lit(text);
+                if text.starts_with('-') && want_ty.int_bits.is_some() {
+                    let ty = self.scalar_ty(want_ty);
+                    dummy_expr_kind(ast::ExprKind::Cast(value, Box::new(ty)))
+                } else {
+                    value
+                }
+            }
             Operand::Float(text) => self.float_lit(text),
             Operand::Bool(b) => self.bool_lit(*b),
             Operand::Null => self.null_expr(want_ty),
@@ -388,12 +411,17 @@ impl<'a> ExprCx<'a> {
             // expressions like `ptrtoint (ptr @g to i64)` lower through the
             // value path; only the true fallback sanitizes to an ident.
             Operand::Other(s) => {
-                let t = s.trim().trim_start_matches('%');
-                if let Some(resolved) = self.names.ssa.get(t).cloned() {
-                    return self.path(&resolved);
+                let s = s.trim();
+                if let Some(inner) = s.strip_prefix("splat (").and_then(|s| s.strip_suffix(')')) {
+                    let (_, scalar) = parse_typed_operand(inner);
+                    return self.operand(&scalar, want_ty);
                 }
                 if let Some(e) = self.const_expr(s, want_ty) {
                     return e;
+                }
+                let (ty, typed) = parse_typed_operand(s);
+                if !ty.raw.is_empty() && !matches!(typed, Operand::Other(_)) {
+                    return self.operand(&typed, &ty);
                 }
                 self.path(&sanitize_owned(s))
             }
@@ -436,17 +464,11 @@ impl<'a> ExprCx<'a> {
             opaque: false,
         };
         match opcode {
-            // Casts: `ptrtoint (ptr @g to i64)` — the `to <ty>` suffix is the
-            // result type, the rest is the single operand.
+            // Reuse the instruction parser so casts handle both SSA and literal
+            // sources identically in normal instructions and constant expressions.
             "ptrtoint" | "inttoptr" | "bitcast" | "trunc" | "zext" | "sext"
             | "fptoui" | "fptosi" | "uitofp" | "sitofp" | "fptrunc" | "fpext"
-            | "addrspacecast" => {
-                let (src, to) = rest.rsplit_once(" to ")?;
-                let (ty, op) = super::values::parse_typed_operand(src);
-                v.op_ty = ty;
-                v.operands.push(op);
-                v.ty = ValTy::parse(to);
-            }
+            | "addrspacecast" => super::values::parse_cast(rest, &mut v),
             "getelementptr" => {
                 let mut rest = rest;
                 super::values::take_flags(&mut rest, &mut v);
@@ -538,19 +560,26 @@ impl<'a> ExprCx<'a> {
                 ThinVec::new(),
             ));
         }
+        if want_ty.is_bool {
+            return self.bool_lit(false);
+        }
         self.int_lit("0")
     }
 
     fn global_ref(&mut self, g: &str) -> Box<ast::Expr> {
-        // `g_<va>` globals render as usize-typed addresses.
-        if let Some(va) = g.strip_prefix("g_") {
+        // Recovered data and function placeholders encode their VA in the
+        // symbol. Use that address directly instead of inventing a Rust item.
+        let va = g.strip_prefix("g_").or_else(|| g.strip_prefix("f_sub_"));
+        if let Some(va) = va {
             let va = va.trim_matches('"');
             if let Ok(v) = u64::from_str_radix(va.trim_start_matches("0x"), 16) {
                 return self.int_lit_suffixed(v as u128, sym::usize);
             }
             return self.int_lit_suffixed(0, sym::usize);
         }
-        self.path(&sanitize_owned(g))
+        let symbol = self.path(&sanitize_owned(g));
+        let address = self.method_call(symbol, "as_ptr", Vec::new());
+        self.cast_usize(address)
     }
 
     pub(crate) fn path_expr(&mut self, segs: &[&str]) -> Box<ast::Expr> {
@@ -766,9 +795,12 @@ impl<'a> ExprCx<'a> {
         if ops.is_empty() {
             return self.zero_expr(&v.ty);
         }
-        // `ptrtoint`/`bitcast` of a GEP/param lowers inline as an operand
-        // (`v_fp36 as u64`): the flow pass binds only multi-use values, and
-        // single-use casts must read their source ident directly.
+        // Rust does not permit integer `as bool` casts. LLVM i1 is a
+        // predicate, so truncating an integer to i1 becomes a nonzero test.
+        if v.ty.is_bool && !v.op_ty.is_bool {
+            let inner = self.operand(&ops[0].clone(), &v.op_ty);
+            return self.binary(ast::BinOpKind::Ne, inner, self.int_lit("0"));
+        }
         let inner = self.operand(&ops[0].clone(), &v.op_ty);
         let ty = self.scalar_ty(&v.ty);
         dummy_expr_kind(ast::ExprKind::Cast(inner, Box::new(ty)))
@@ -904,13 +936,25 @@ impl<'a> ExprCx<'a> {
         if callee.starts_with("llvm.") && !v.opaque {
             return self.intrinsic(&callee, args, v);
         }
-        // Opaque asm calls (`revenant.asm.*`) lower to their sanitized
-        // extern name (`revenant_asm_pause`), never `_()`: the callee is
-        // preserved by the parser now.
+        // Opaque asm has no Rust declaration or recoverable call signature.
+        // Keep a typed placeholder instead of emitting an unresolved symbol.
+        if v.opaque {
+            let value = if v.ty.is_void {
+                dummy_expr_kind(ast::ExprKind::Block(dummy_block(Vec::new()), None))
+            } else {
+                let zero = self.zero_expr(&v.ty);
+                dummy_expr_kind(ast::ExprKind::Cast(zero, Box::new(self.scalar_ty(&v.ty))))
+            };
+            let sink = self.path_expr(&["core", "hint", "black_box"]);
+            return dummy_expr_kind(ast::ExprKind::Call(
+                sink,
+                [value].into_iter().collect(),
+            ));
+        }
         let name = if name.is_empty() || name == "_" { "revenant_asm_op".to_string() } else { name };
         let f = self.path(&name);
         let call = dummy_expr_kind(ast::ExprKind::Call(f, args.into_iter().collect()));
-        if v.opaque || self.externs.contains(&name) {
+        if self.externs.contains(&name) {
             return self.wrap_unsafe_expr(call, v);
         }
         call
@@ -1006,7 +1050,13 @@ impl<'a> ExprCx<'a> {
                 if name.contains("smin") || name.contains("umin") { "min" } else { "max" };
             let mut it = args.into_iter();
             let l = it.next().unwrap();
-            let r = it.next().unwrap();
+            let mut r = it.next().unwrap();
+            if v.op_ty.raw.starts_with('<') {
+                r = dummy_expr_kind(ast::ExprKind::Cast(
+                    r,
+                    Box::new(self.scalar_ty(&ValTy::parse("i64"))),
+                ));
+            }
             return self.method_call(l, m, vec![r]);
         }
         if (name.starts_with("llvm.ctpop.")
@@ -1309,6 +1359,19 @@ impl<'a> ExprCx<'a> {
         let val = self.operand(&ops[0].clone(), &v.op_ty);
         if let Operand::Ssa(dst) = &ops[1] {
             if self.names.locals.contains_key(dst) || self.names.aliased(dst) {
+                let val = match self.local_tys.get(dst).cloned() {
+                    Some((crate::ir::Ty::Int(bits), di))
+                        if Some(bits) != v.op_ty.int_bits =>
+                    {
+                        let target = self.types.ty(&crate::ir::Ty::Int(bits), &di);
+                        dummy_expr_kind(ast::ExprKind::Cast(val, Box::new(target)))
+                    }
+                    Some((ty @ crate::ir::Ty::Ptr(_), di)) if !v.op_ty.is_ptr => {
+                        let target = self.types.ty(&ty, &di);
+                        dummy_expr_kind(ast::ExprKind::Cast(val, Box::new(target)))
+                    }
+                    _ => val,
+                };
                 let slot = self.ssa_ref(dst);
                 let assign = dummy_expr_kind(ast::ExprKind::Assign(slot, val, DUMMY_SP));
                 return dummy_stmt(ast::StmtKind::Semi(assign));
