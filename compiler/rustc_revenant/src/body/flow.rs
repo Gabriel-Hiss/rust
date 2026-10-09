@@ -498,6 +498,13 @@ impl<'a> FlowCx<'a> {
                 "store" if self.store_targets_alias(&v) => {
                     self.defined.insert(name.clone());
                 }
+                // Stores through frame GEPs (`store %x, %fpN`) address the
+                // recovered `frame` bytes, which have no Rust binding: the
+                // stored value is already bound as its own `let`, so elide
+                // the store instead of referencing unbound idents.
+                "store" if self.store_targets_frame_gep(&v) => {
+                    self.defined.insert(name.clone());
+                }
                 "store" => {
                     out.push(self.expr.store_stmt(&v));
                     self.defined.insert(name.clone());
@@ -645,6 +652,23 @@ impl<'a> FlowCx<'a> {
             });
         }
         e
+    }
+    /// True when a store writes through a frame GEP (`%fpN`): the frame has
+    /// no Rust binding, so the store is unrepresentable; the value operand
+    /// is already bound as its own `let`.
+    fn store_targets_frame_gep(&self, v: &crate::body::values::Value) -> bool {
+        if v.operands.len() < 2 {
+            return false;
+        }
+        match &v.operands[1] {
+            crate::body::values::Operand::Ssa(dst) => {
+                // `%fpN` GEP results lower to `v_fpN` idents; anything the
+                // name table maps to a `v_fp` local is a frame slot.
+                self.expr.names.ssa.get(dst).is_some_and(|s| s.starts_with("v_fp"))
+                    || dst.starts_with("fp")
+            }
+            _ => false,
+        }
     }
     /// True when a store writes to an aliased-away alloca (elide it).
     fn store_targets_alias(&self, v: &crate::body::values::Value) -> bool {
@@ -1128,6 +1152,11 @@ impl<'a> FlowCx<'a> {
             | crate::ir::Ty::X86Fp80
             | crate::ir::Ty::Fp128 => self.expr.float_lit_pub("0.0"),
             crate::ir::Ty::Ptr(_) => dummy_expr_kind(ast::ExprKind::Call(
+                self.expr.path_expr(&["std", "ptr", "null_mut"]),
+                ThinVec::new(),
+            )),
+            // Fixed-size frame arrays lower to `*mut i8` locals: null init.
+            crate::ir::Ty::Array(..) => dummy_expr_kind(ast::ExprKind::Call(
                 self.expr.path_expr(&["std", "ptr", "null_mut"]),
                 ThinVec::new(),
             )),
