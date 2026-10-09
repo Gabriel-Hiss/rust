@@ -80,9 +80,26 @@ fn fn_sig(func: &Func, types: &mut dyn TypeBuilder, di: &FuncDiSig<'_>) -> ast::
                 .or(p.name.as_deref())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("arg{i}"));
+            let local_di = func
+                .locals
+                .iter()
+                .find(|l| {
+                    l.di_name.as_deref().is_some_and(|local_name| {
+                        p.di_name.as_deref() == Some(local_name)
+                            || p.name.as_deref() == Some(local_name)
+                    })
+                })
+                .map(|l| &l.di_ty);
+            let param_di = di
+                .params
+                .get(i)
+                .copied()
+                .filter(|ty| !matches!(**ty, DiTy::None))
+                .or(local_di)
+                .unwrap_or(&DiTy::None);
             ast::Param {
                 attrs: AttrVec::new(),
-                ty: Box::new(types.ty(&p.ty, di.params.get(i).copied().unwrap_or(&DiTy::None))),
+                ty: Box::new(types.ty(&p.ty, param_di)),
                 pat: ident_pat(&name),
                 id: DUMMY_NODE_ID,
                 span: DUMMY_SP,
