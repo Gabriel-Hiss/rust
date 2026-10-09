@@ -14,6 +14,9 @@
 //! `types/` is owned by MuseRustcTypes and `body/` by MuseRustcBody; until
 //! their implementations land, this crate compiles against the stubs in those
 //! modules.
+// Temporary lint allowances until the Rust body builder finishes landing.
+#![allow(dead_code, unused)]
+#![allow(rustc::default_hash_types, rustc::potential_query_instability)]
 
 pub mod body;
 pub mod driver;
