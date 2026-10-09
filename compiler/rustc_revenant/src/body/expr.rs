@@ -253,7 +253,7 @@ impl<'a> ExprCx<'a> {
         let mut externs = FxHashSet::default();
         for b in &func.blocks {
             for insn in &b.insns {
-                if insn.opcode == "call" {
+                if matches!(insn.opcode.as_str(), "call" | "invoke") {
                     let t = insn.text.trim();
                     if let Some(at) = t.find('@') {
                         let name: String = t[at + 1..]
@@ -388,13 +388,21 @@ impl<'a> ExprCx<'a> {
     /// Lower an operand to an expression.
     pub(crate) fn operand(&mut self, op: &Operand, want_ty: &ValTy) -> Box<ast::Expr> {
         match op {
-            Operand::Ssa(name) => self.ssa_ref(name),
+            Operand::Ssa(name) => {
+                let value = self.ssa_ref(name);
+                if want_ty.is_ptr || want_ty.is_float || want_ty.int_bits.is_some() {
+                    let ty = self.scalar_ty(want_ty);
+                    dummy_expr_kind(ast::ExprKind::Cast(value, Box::new(ty)))
+                } else {
+                    value
+                }
+            }
             Operand::Int(text) if want_ty.is_bool => {
                 self.bool_lit(text.trim_start_matches('-') != "0")
             }
             Operand::Int(text) => {
                 let value = self.int_lit(text);
-                if text.starts_with('-') && want_ty.int_bits.is_some() {
+                if want_ty.int_bits.is_some() {
                     let ty = self.scalar_ty(want_ty);
                     dummy_expr_kind(ast::ExprKind::Cast(value, Box::new(ty)))
                 } else {
@@ -581,6 +589,10 @@ impl<'a> ExprCx<'a> {
             let symbol = self.path(&sanitize_owned(g));
             return self.cast_usize(symbol);
         }
+        if g.starts_with("f_") {
+            let function = self.path(&sanitize_owned(g));
+            return self.cast_usize(function);
+        }
         let symbol = self.path(&sanitize_owned(g));
         let address = self.method_call(symbol, "as_ptr", Vec::new());
         self.cast_usize(address)
@@ -700,10 +712,17 @@ impl<'a> ExprCx<'a> {
                 }
             }
         }
-        let l = self.operand(&a, &v.op_ty);
-        let r = self.operand(&b, &v.op_ty);
-        let l = self.mask_neg_lit(l, &a, &v.op_ty);
-        let r = self.mask_neg_lit(r, &b, &v.op_ty);
+        let operand_ty = if v.op_ty.raw.starts_with('<') {
+            ValTy::parse("i128")
+        } else {
+            v.op_ty.clone()
+        };
+        let l = self.operand(&a, &operand_ty);
+        let r = self.operand(&b, &operand_ty);
+        let l = self.coerce_ir_value(l, &operand_ty);
+        let r = self.coerce_ir_value(r, &operand_ty);
+        let l = self.mask_neg_lit(l, &a, &operand_ty);
+        let r = self.mask_neg_lit(r, &b, &operand_ty);
         self.binary(kind, l, r)
     }
 
@@ -1210,7 +1229,7 @@ impl<'a> ExprCx<'a> {
         }
     }
 
-    fn scalar_ty(&mut self, ty: &ValTy) -> ast::Ty {
+    pub(crate) fn scalar_ty(&mut self, ty: &ValTy) -> ast::Ty {
         if ty.is_bool {
             return self.named_ty("bool");
         }
@@ -1241,6 +1260,15 @@ impl<'a> ExprCx<'a> {
 
     fn coerce_ir_int(&mut self, e: Box<ast::Expr>, ty: &ValTy) -> Box<ast::Expr> {
         if ty.int_bits.is_some() && !ty.is_bool {
+            let target = self.scalar_ty(ty);
+            dummy_expr_kind(ast::ExprKind::Cast(e, Box::new(target)))
+        } else {
+            e
+        }
+    }
+
+    fn coerce_ir_value(&mut self, e: Box<ast::Expr>, ty: &ValTy) -> Box<ast::Expr> {
+        if ty.int_bits.is_some() && !ty.is_bool || ty.is_float {
             let target = self.scalar_ty(ty);
             dummy_expr_kind(ast::ExprKind::Cast(e, Box::new(target)))
         } else {
@@ -1347,6 +1375,13 @@ impl<'a> ExprCx<'a> {
                     return true;
                 }
                 match v.callee.as_deref() {
+                    Some(c)
+                        if c.starts_with("llvm.memcpy")
+                            || c.starts_with("llvm.memmove")
+                            || c.starts_with("llvm.memset") =>
+                    {
+                        true
+                    }
                     Some(c) if c.starts_with("llvm.") => false,
                     Some(c) => self.externs.contains(&sanitize_owned(c)),
                     None => true,
