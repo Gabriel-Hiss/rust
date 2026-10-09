@@ -9,7 +9,7 @@ use crate::traits::{BodyBuilder, TypeBuilder};
 
 /// Make `name` a legal Rust identifier: replace bad chars with `_`, prefix a
 /// leading digit, disambiguate keywords by a trailing underscore.
-pub fn sanitize_ident(name: &str) -> String {
+pub(crate) fn sanitize_ident(name: &str) -> String {
     let mut s: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
@@ -109,7 +109,7 @@ fn fn_sig(func: &Func, types: &mut dyn TypeBuilder, di: &FuncDiSig<'_>) -> ast::
 }
 
 /// Lower a module to an `ast::Crate`.
-pub fn lower_module(
+pub(crate) fn lower_module(
     module: &Module,
     types: &mut impl TypeBuilder,
     bodies: &mut impl BodyBuilder,

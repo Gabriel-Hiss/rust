@@ -7,6 +7,8 @@ use std::path::Path;
 
 use rustc_llvm::RustString;
 
+// The C ABI can return either discriminant, though Rust only constructs neither.
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Copy, Clone, PartialEq)]
 enum LLVMRustResult {
