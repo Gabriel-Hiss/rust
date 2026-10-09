@@ -157,6 +157,15 @@ impl Values {
                         term.succs.iter().map(|s| s.to_string()).collect(),
                     );
                     v.terms.insert(bi, term);
+                    if insn.opcode == "invoke" {
+                        let mut value = parse_value(insn);
+                        value.opcode = "call".to_string();
+                        if value.name.is_empty() {
+                            value.name = format!("__rv_invoke_{bi}_{}", v.by_name.len());
+                        }
+                        v.per_block[bi].push(value.name.clone());
+                        v.by_name.insert(value.name.clone(), value);
+                    }
                     continue;
                 }
                 let value = parse_value(insn);
@@ -481,7 +490,7 @@ fn parse_value(insn: &Insn) -> Value {
         opaque: false,
     };
     match insn.opcode.as_str() {
-        "call" => parse_call(rest, &mut v),
+        "call" | "invoke" => parse_call(rest, &mut v),
         "phi" => parse_phi(rest, &mut v),
         "getelementptr" => parse_gep(rest, &mut v),
         "icmp" | "fcmp" => parse_cmp(rest, &mut v),
