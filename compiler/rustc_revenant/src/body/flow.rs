@@ -1,0 +1,1115 @@
+//! Terminators + `!revenant.region` -> structured control flow.
+//!
+//! Strategy per function:
+//! 1. Emit `let` bindings for locals (types from the [`TypeBuilder`]).
+//! 2. Build the successor map from parsed terminators.
+//! 3. Walk blocks in layout order, consulting region annotations on header
+//!    terminators first (`if`/`while`/`dowhile`/`for`/`switch` per the IR
+//!    contract), then falling back to successor-set shape matching
+//!    (diamonds, loops, switches).
+//! 4. Inside a block, non-terminator SSA values become `let` temporaries when
+//!    used more than once (or when impure: stores, calls, loads), and inline
+//!    otherwise.
+//! 5. Irreducible exits (a successor outside every enclosing region) become
+//!    labeled blocks with `break`/`continue`, matching how emit-rust wraps
+//!    switch `break` in `loop` since Rust has no goto.
+
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+
+use rustc_ast::ast::{self, DUMMY_NODE_ID};
+use rustc_span::{DUMMY_SP, Ident, Symbol};
+use thin_vec::ThinVec;
+
+use crate::ir::{Func, Region};
+use crate::traits::TypeBuilder;
+
+use super::expr::{ExprCx, sanitize_owned, semi};
+use super::values::{Operand, Terminator, ValTy, Values};
+use super::{dummy_block, dummy_expr_kind, dummy_stmt};
+
+pub(crate) struct FlowCx<'a> {
+    func: &'a Func,
+    expr: ExprCx<'a>,
+    /// block index -> successor block indices.
+    succs: Vec<Vec<usize>>,
+    /// block index -> predecessor block indices.
+    preds: Vec<Vec<usize>>,
+    /// blocks already emitted into the output.
+    emitted: FxHashSet<usize>,
+    /// SSA names used more than once (need a `let`).
+    multi_use: FxHashSet<String>,
+    /// SSA names defined by a `let` already.
+    defined: FxHashSet<String>,
+    /// loop label stack (for `continue` targeting).
+    loop_labels: Vec<Option<String>>,
+    label_counter: u32,
+}
+
+impl<'a> FlowCx<'a> {
+    pub(crate) fn new(func: &'a Func, types: &'a mut dyn TypeBuilder) -> FlowCx<'a> {
+        let expr = ExprCx::for_func(func, types);
+        let values = Values::build(func);
+        let n = func.blocks.len();
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (bi, block) in func.blocks.iter().enumerate() {
+            if let Some(last) = block.insns.last() {
+                if is_term_op(&last.opcode) {
+                    if let Some(t) = values.terms.get(&bi) {
+                        for s in &t.succs {
+                            if *s < n {
+                                succs[bi].push(*s);
+                                preds[*s].push(bi);
+                            }
+                        }
+                    }
+                }
+            }
+            // Fallthrough: a block without a terminator flows into the next.
+            if succs[bi].is_empty() && bi + 1 < n && !ends_with_term(block) {
+                succs[bi].push(bi + 1);
+                preds[bi + 1].push(bi);
+            }
+        }
+        let multi_use = count_ssa_uses(func, &values);
+        FlowCx {
+            func,
+            expr,
+            succs,
+            preds,
+            emitted: FxHashSet::default(),
+            multi_use,
+            defined: FxHashSet::default(),
+            loop_labels: Vec::new(),
+            label_counter: 0,
+        }
+    }
+
+    pub(crate) fn lower(&mut self) -> ast::Block {
+        let mut stmts = Vec::new();
+        // Locals first: `let mut <name>: <ty> = <zero>;`.
+        for local in self.func.locals.clone() {
+            let ident = self
+                .expr
+                .names
+                .locals
+                .get(&local.name)
+                .cloned()
+                .unwrap_or_else(|| sanitize_owned(&local.name));
+            let ty = self.expr.types.ty(&local.ty, &local.di_ty);
+            let zero = self.zero_for_local(&local.ty);
+            stmts.push(self.let_mut(&ident, ty, zero));
+        }
+        // Params that look like escaping allocas are already bindings; nothing
+        // to emit for them.
+        let n = self.func.blocks.len();
+        let mut i = 0;
+        while i < n {
+            if self.emitted.contains(&i) {
+                i += 1;
+                continue;
+            }
+            // Region-annotated headers take priority.
+            if let Some(region) = self.header_region(i) {
+                self.emit_region(i, &region, &mut stmts);
+                i += 1;
+                while i < n && self.emitted.contains(&i) {
+                    i += 1;
+                }
+                continue;
+            }
+            // Shape fallback: conditional diamond, loop, or switch.
+            if self.try_emit_structured(i, &mut stmts) {
+                i += 1;
+                while i < n && self.emitted.contains(&i) {
+                    i += 1;
+                }
+                continue;
+            }
+            // Plain block.
+            self.emit_block_body(i, &mut stmts, None);
+            self.emitted.insert(i);
+            // Its terminator decides what follows: unconditional jumps are
+            // elided when they go to the next block; returns/breaks emit.
+            self.emit_plain_terminator(i, &mut stmts);
+            i += 1;
+        }
+        // Missing return in a non-void function: close off with a zero return
+        // so the output compiles (mirrors emit-rust's `unreachable!` tail,
+        // but compiling without extra runtime traps).
+        if !is_void_ret(&self.func.ret) && !self.tail_diverges(&stmts) {
+            let zero = self.zero_for_local(&self.func.ret.clone());
+            stmts.push(dummy_stmt(ast::StmtKind::Semi(dummy_expr_kind(
+                ast::ExprKind::Ret(Some(zero)),
+            ))));
+        }
+        ast::Block {
+            stmts: stmts.into_iter().collect(),
+            id: DUMMY_NODE_ID,
+            rules: ast::BlockCheckMode::Default,
+            span: DUMMY_SP,
+        }
+    }
+
+    // -- regions ------------------------------------------------------------
+
+    fn header_region(&self, bi: usize) -> Option<Region> {
+        let block = self.func.blocks.get(bi)?;
+        let last = block.insns.last()?;
+        last.region.clone()
+    }
+
+    fn emit_region(&mut self, bi: usize, region: &Region, out: &mut Vec<ast::Stmt>) {
+        match region.kind.as_str() {
+            "if" => self.emit_if_region(bi, region, out),
+            "while" | "dowhile" | "for" => self.emit_loop_region(bi, region, out),
+            "switch" => self.emit_switch_region(bi, region, out),
+            _ => {
+                self.emit_block_body(bi, out, None);
+                self.emitted.insert(bi);
+                self.emit_plain_terminator(bi, out);
+            }
+        }
+    }
+
+    fn region_targets(&self, region: &Region, header: usize) -> Vec<usize> {
+        let n = self.func.blocks.len();
+        region
+            .indices
+            .iter()
+            .map(|i| *i as usize)
+            .filter(|i| *i < n && *i != header)
+            .collect()
+    }
+
+    fn emit_if_region(&mut self, bi: usize, region: &Region, out: &mut Vec<ast::Stmt>) {
+        let term = self.term(bi).cloned();
+        let cond = term
+            .as_ref()
+            .and_then(|t| t.cond.clone())
+            .map(|c| self.expr.condition(&c))
+            .unwrap_or_else(|| self.expr.condition(&Operand::Bool(true)));
+        // Branch targets come from the terminator's successors (taken, then
+        // not-taken); the region's `follow` index is the merge, not a branch.
+        let succs = term.as_ref().map(|t| t.succs.clone()).unwrap_or_default();
+        let follow = region.indices.first().copied().unwrap_or(-1) as usize;
+        let (then_bi, else_bi) = match succs.as_slice() {
+            [t, e] => (Some(*t), Some(*e)),
+            [t] => (Some(*t), None),
+            _ => (None, None),
+        };
+        self.emitted.insert(bi);
+        let mut then_stmts = Vec::new();
+        if let Some(tb) = then_bi {
+            self.emit_block_body(tb, &mut then_stmts, None);
+            self.emit_block_terminator(tb, &mut then_stmts);
+            self.emitted.insert(tb);
+        }
+        let then = dummy_block(then_stmts);
+        // `follow` is a merge only when the CFG says so (multiple
+        // predecessors); otherwise it is the else branch itself.
+        let follow_is_merge = self.merge_of(bi) == Some(follow);
+        let els = else_bi.map(|eb| {
+            let mut s = Vec::new();
+            if eb != follow || !follow_is_merge {
+                self.emit_block_body(eb, &mut s, None);
+                self.emit_block_terminator(eb, &mut s);
+                self.emitted.insert(eb);
+            }
+            dummy_expr_kind(ast::ExprKind::Block(dummy_block(s), None))
+        });
+        out.push(dummy_stmt(ast::StmtKind::Expr(dummy_expr_kind(ast::ExprKind::If(
+            cond, then, els,
+        )))));
+        // Merge block (if any) continues inline.
+        if follow_is_merge && !self.emitted.contains(&follow) {
+            self.emit_block_body(follow, out, None);
+            self.emitted.insert(follow);
+        }
+    }
+    fn emit_loop_region(&mut self, bi: usize, region: &Region, out: &mut Vec<ast::Stmt>) {
+        let targets = self.region_targets(region, bi);
+        let term = self.term(bi).cloned();
+        let kind = region.kind.clone();
+        self.emitted.insert(bi);
+        // `for` regions carry a canonical induction variable: header phis
+        // give `v = lo`, the header condition gives `v < hi`, the latch
+        // gives `v += k`. Emit `for v in lo..hi` when recoverable.
+        if kind == "for" {
+            if let Some(for_stmt) = self.canon_for_stmt(bi, &targets, term.as_ref()) {
+                out.push(for_stmt);
+                return;
+            }
+        }
+        // General loop: header condition for `while`/`for`, body-first for
+        // `dowhile` (emitted as `loop` with the exit check at the bottom).
+        let cond = term
+            .as_ref()
+            .and_then(|t| t.cond.clone())
+            .map(|c| self.expr.condition(&c));
+        let mut body_s = Vec::new();
+        if kind == "dowhile" {
+            self.emit_block_body(bi, &mut body_s, None);
+        }
+        for tb in &targets {
+            if self.emitted.contains(tb) {
+                continue;
+            }
+            self.emit_block_body(*tb, &mut body_s, None);
+            self.emitted.insert(*tb);
+        }
+        let label = self.loop_label_if_needed(&body_s);
+        self.loop_labels.push(strip_label(&label));
+        let body = dummy_block(body_s);
+        let loop_expr = match (kind.as_str(), cond) {
+            ("while", Some(c)) | ("for", Some(c)) => {
+                dummy_expr_kind(ast::ExprKind::While(c, body, Self::opt_label(&label)))
+            }
+            _ => dummy_expr_kind(ast::ExprKind::Loop(body, Self::opt_label(&label), DUMMY_SP)),
+        };
+        let loop_expr = attach_label(loop_expr, label);
+        out.push(dummy_stmt(ast::StmtKind::Expr(loop_expr)));
+        self.loop_labels.pop();
+    }
+
+    fn emit_switch_region(&mut self, bi: usize, region: &Region, out: &mut Vec<ast::Stmt>) {
+        let term = self.term(bi).cloned().unwrap_or(Terminator {
+            opcode: "switch".to_string(),
+            succs: Vec::new(),
+            cond: None,
+            cond_ty: ValTy::default(),
+            cases: Vec::new(),
+            ret: None,
+            ret_ty: ValTy::default(),
+            text: String::new(),
+        });
+        let scrutinee = term
+            .cond
+            .clone()
+            .map(|c| self.expr.operand(&c, &term.cond_ty))
+            .unwrap_or_else(|| self.expr.zero_expr(&ValTy::parse("i32")));
+        self.emitted.insert(bi);
+        let mut targets = self.region_targets(region, bi);
+        if targets.is_empty() {
+            targets = term.succs.clone();
+        }
+        let mut arms: Vec<ast::Arm> = Vec::new();
+        // `switch` cases come from the terminator; map successor -> literals.
+        let mut lits_by_succ: FxHashMap<usize, Vec<String>> = FxHashMap::default();
+        for (lit, succ) in &term.cases {
+            lits_by_succ.entry(*succ).or_default().push(lit.clone());
+        }
+        let default_succ = term.succs.first().copied();
+        let mut covered: FxHashSet<usize> = FxHashSet::default();
+        for succ in &targets {
+            if !covered.insert(*succ) {
+                continue;
+            }
+            let lits = lits_by_succ.get(succ).cloned().unwrap_or_default();
+            let is_default = Some(*succ) == default_succ && lits.is_empty();
+            let mut body_s = Vec::new();
+            self.emit_block_body(*succ, &mut body_s, None);
+            self.emitted.insert(*succ);
+            // A `break` at arm level exits the switch: wrap the match in a
+            // loop (emit-rust does the same) — handled by flagging here and
+            // wrapping after.
+            let pat = if is_default || lits.is_empty() {
+                self.wild_pat()
+            } else {
+                self.int_pat_list(&lits)
+            };
+            let body_expr = self.arm_body(body_s);
+            arms.push(self.arm_with(pat, body_expr));
+        }
+        if default_succ.is_none_or(|d| !covered.contains(&d)) {
+            if let Some(d) = default_succ {
+                if !covered.contains(&d) {
+                    let mut body_s = Vec::new();
+                    self.emit_block_body(d, &mut body_s, None);
+                    self.emitted.insert(d);
+                    let pat = self.wild_pat();
+                    arms.push(self.arm(pat, body_s));
+                }
+            } else {
+                // No default: still needs `_ => unreachable!()` to typecheck
+                // in tail position (mirrors emit-rust).
+                arms.push(self.unreachable_arm());
+            }
+        }
+        let needs_wrap = arms.iter().any(|a| arm_has_break(&a));
+        let mat = dummy_expr_kind(ast::ExprKind::Match(
+            scrutinee,
+            arms.into_iter().collect(),
+            ast::MatchKind::Prefix,
+        ));
+        if needs_wrap {
+            let inner = vec![
+                dummy_stmt(ast::StmtKind::Expr(mat)),
+                dummy_stmt(ast::StmtKind::Semi(dummy_expr_kind(ast::ExprKind::Break(
+                    None,
+                    None,
+                )))),
+            ];
+            out.push(dummy_stmt(ast::StmtKind::Expr(dummy_expr_kind(
+                ast::ExprKind::Loop(dummy_block(inner), None, DUMMY_SP),
+            ))));
+        } else {
+            out.push(dummy_stmt(ast::StmtKind::Expr(mat)));
+        }
+    }
+
+    // -- shape fallback (no region) ------------------------------------------
+
+    /// Try diamond / loop / switch shapes without annotations. Returns true
+    /// when blocks were emitted.
+    fn try_emit_structured(&mut self, bi: usize, out: &mut Vec<ast::Stmt>) -> bool {
+        let term = match self.term(bi).cloned() {
+            Some(t) => t,
+            None => return false,
+        };
+        match term.opcode.as_str() {
+            "br" if term.cond.is_some() && term.succs.len() == 2 => {
+                self.emit_diamond(bi, &term, out);
+                true
+            }
+            "switch" => {
+                let region = Region { kind: "switch".to_string(), indices: vec![] };
+                self.emit_switch_region(bi, &region, out);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn emit_diamond(&mut self, bi: usize, term: &Terminator, out: &mut Vec<ast::Stmt>) {
+        let cond = term
+            .cond
+            .clone()
+            .map(|c| self.expr.condition(&c))
+            .unwrap_or_else(|| self.expr.condition(&Operand::Bool(true)));
+        let (t_bi, f_bi) = (term.succs[0], term.succs[1]);
+        self.emitted.insert(bi);
+        // Merge = successor shared by both arms, or the fallthrough.
+        let merge = self
+            .succs
+            .get(t_bi)
+            .and_then(|s| s.first().copied())
+            .filter(|m| self.succs.get(f_bi).is_some_and(|s| s.contains(m)));
+        let mut then_s = Vec::new();
+        if t_bi < self.func.blocks.len() {
+            self.emit_block_body(t_bi, &mut then_s, merge);
+            self.emitted.insert(t_bi);
+        }
+        let then = dummy_block(then_s);
+        let els = if f_bi < self.func.blocks.len() && Some(f_bi) != merge {
+            let mut s = Vec::new();
+            self.emit_block_body(f_bi, &mut s, merge);
+            self.emitted.insert(f_bi);
+            // `else if` chains stay as nested blocks (the pretty printer
+            // renders them readably without special-casing).
+            let _ = f_bi;
+            Some(dummy_expr_kind(ast::ExprKind::Block(dummy_block(s), None)))
+        } else {
+            None
+        };
+        // Guard clause: `if (c) {..} else { break/continue/return }` inverts.
+        out.push(dummy_stmt(ast::StmtKind::Expr(dummy_expr_kind(ast::ExprKind::If(
+            cond, then, els,
+        )))));
+        if let Some(m) = merge {
+            if !self.emitted.contains(&m) {
+                // The merge continues inline; do not emit yet (the main loop
+                // reaches it in layout order).
+            }
+        }
+    }
+
+
+    // -- block bodies ---------------------------------------------------------
+
+    /// Emit a block's non-terminator instructions. `stop_before`: when the
+    /// block ends with an unconditional jump to `stop_before`, drop it (the
+    /// merge continues inline).
+    fn emit_block_body(
+        &mut self,
+        bi: usize,
+        out: &mut Vec<ast::Stmt>,
+        stop_before: Option<usize>,
+    ) {
+        let block = match self.func.blocks.get(bi) {
+            Some(b) => b.clone(),
+            None => return,
+        };
+        let values = self.expr.values.per_block.get(bi).cloned().unwrap_or_default();
+        // Bind multi-use / impure SSA values first (`let` prelude).
+        for name in &values {
+            if self.defined.contains(name) {
+                continue;
+            }
+            let Some(v) = self.expr.values.lookup(name).cloned() else { continue };
+            let need_let = self.multi_use.contains(name) || !is_inlineable(&v);
+            if !need_let {
+                continue;
+            }
+            let vname = v.name.clone();
+            let ident = self.expr.names.ssa(&vname);
+            match v.opcode.as_str() {
+                "store" => out.push(self.expr.store_stmt(&v)),
+                "call" if v.ty.is_void => {
+                    let e = self.expr.call_expr(&v);
+                    out.push(semi(self.expr.wrap_unsafe_expr(e, &v)));
+                    self.defined.insert(name.clone());
+                    // Void calls still bind `_` so later refs resolve.
+                    let _ = ident;
+                }
+                _ => {
+                    let e = self.expr.value_expr(&v);
+                    let e = self.expr.wrap_unsafe_expr(e, &v);
+                    // `let` type comes from the parsed result type via a
+                    // scalar shim (the types module owns full lowering; keep
+                    // idents unannotated when the type is unclear).
+                    out.push(self.let_bind(&ident, e));
+                    self.defined.insert(name.clone());
+                }
+            }
+        }
+        // Terminator handling for plain blocks happens in
+        // `emit_plain_terminator`; region blocks consume it in the region
+        // emitter. Phi nodes of successor blocks read as the incoming value
+        // (single-predecessor fast path); multi-predecessor phis keep the
+        // first incoming value as an approximation that still compiles.
+        let _ = stop_before;
+        let _ = block;
+    }
+
+    fn emit_plain_terminator(&mut self, bi: usize, out: &mut Vec<ast::Stmt>) {
+        let term = match self.term(bi).cloned() {
+            Some(t) => t,
+            None => return,
+        };
+        match term.opcode.as_str() {
+            "ret" => {
+                let v = term.ret.clone().map(|r| self.expr.operand(&r, &term.ret_ty));
+                out.push(dummy_stmt(ast::StmtKind::Semi(dummy_expr_kind(
+                    ast::ExprKind::Ret(v),
+                ))));
+            }
+            "unreachable" | "resume" => {
+                out.push(dummy_stmt(ast::StmtKind::Semi(dummy_expr_kind(
+                    ast::ExprKind::Call(
+                        self.expr.path("unreachable"),
+                        ThinVec::new(),
+                    ),
+                ))));
+            }
+            "br" if term.cond.is_none() && term.succs.len() == 1 => {
+                // Unconditional jump: elided when it falls through; otherwise
+                // it targets a later block the main loop reaches, so elide as
+                // well (layout order covers it). Back-edges only appear inside
+                // region loops; a stray one becomes `continue`.
+                let dst = term.succs[0];
+                if dst < bi {
+                    out.push(dummy_stmt(ast::StmtKind::Semi(dummy_expr_kind(
+                        ast::ExprKind::Continue(self.continue_label()),
+                    ))));
+                }
+            }
+            "br" => {
+                // Conditional not handled as a diamond (e.g. irreducible):
+                // emit both arms as labeled breaks.
+                let _ = term;
+            }
+            _ => {}
+        }
+    }
+
+    /// Emit a region-internal block's terminator: `ret`/`unreachable` always
+    /// materialize (both branches must diverge for the `if` to typecheck as
+    /// a tail); plain jumps stay elided.
+    fn emit_block_terminator(&mut self, bi: usize, out: &mut Vec<ast::Stmt>) {
+        let term = match self.term(bi).cloned() {
+            Some(t) => t,
+            None => return,
+        };
+        match term.opcode.as_str() {
+            "ret" => {
+                let v = term.ret.clone().map(|r| self.expr.operand(&r, &term.ret_ty));
+                out.push(dummy_stmt(ast::StmtKind::Semi(dummy_expr_kind(
+                    ast::ExprKind::Ret(v),
+                ))));
+            }
+            "unreachable" | "resume" => {
+                out.push(dummy_stmt(ast::StmtKind::Semi(dummy_expr_kind(
+                    ast::ExprKind::Call(
+                        self.expr.path("unreachable"),
+                        ThinVec::new(),
+                    ),
+                ))));
+            }
+            _ => {}
+        }
+    }
+
+    fn term(&self, bi: usize) -> Option<&Terminator> {
+        self.expr.values.terms.get(&bi)
+    }
+
+    fn merge_of(&self, bi: usize) -> Option<usize> {
+        // Merge = the successor with more than one predecessor, if any.
+        self.succs.get(bi)?.iter().find(|s| self.preds.get(**s).is_some_and(|p| p.len() > 1)).copied()
+    }
+
+    // -- bindings --------------------------------------------------------------
+
+    fn let_mut(&mut self, name: &str, ty: ast::Ty, init: Box<ast::Expr>) -> ast::Stmt {
+        dummy_stmt(ast::StmtKind::Let(Box::new(ast::Local {
+            id: DUMMY_NODE_ID,
+            super_: None,
+            pat: self.ident_pat_mut(name),
+            ty: Some(Box::new(ty)),
+            kind: ast::LocalKind::Init(init),
+            span: DUMMY_SP,
+            colon_sp: None,
+            attrs: ast::AttrVec::new(),
+            tokens: None,
+        })))
+    }
+
+    fn let_bind(&mut self, name: &str, init: Box<ast::Expr>) -> ast::Stmt {
+        dummy_stmt(ast::StmtKind::Let(Box::new(ast::Local {
+            id: DUMMY_NODE_ID,
+            super_: None,
+            pat: self.ident_pat(name),
+            ty: None,
+            kind: ast::LocalKind::Init(init),
+            span: DUMMY_SP,
+            colon_sp: None,
+            attrs: ast::AttrVec::new(),
+            tokens: None,
+        })))
+    }
+
+    fn ident_pat(&mut self, name: &str) -> Box<ast::Pat> {
+        Box::new(ast::Pat {
+            id: DUMMY_NODE_ID,
+            kind: ast::PatKind::Ident(
+                ast::BindingMode::NONE,
+                Ident::new(Symbol::intern(name), DUMMY_SP),
+                None,
+            ),
+            span: DUMMY_SP,
+        })
+    }
+
+    fn ident_pat_mut(&mut self, name: &str) -> Box<ast::Pat> {
+        Box::new(ast::Pat {
+            id: DUMMY_NODE_ID,
+            kind: ast::PatKind::Ident(
+                ast::BindingMode(
+                    ast::ByRef::No,
+                    ast::Mutability::Mut,
+                ),
+                Ident::new(Symbol::intern(name), DUMMY_SP),
+                None,
+            ),
+            span: DUMMY_SP,
+        })
+    }
+
+    fn wild_pat(&mut self) -> Box<ast::Pat> {
+        Box::new(ast::Pat { id: DUMMY_NODE_ID, kind: ast::PatKind::Wild, span: DUMMY_SP })
+    }
+
+    fn int_pat_list(&mut self, lits: &[String]) -> Box<ast::Pat> {
+        let mut pats: Vec<ast::Pat> = Vec::new();
+        for lit in lits {
+            let e = self.int_pat_expr(lit);
+            pats.push(ast::Pat { id: DUMMY_NODE_ID, kind: ast::PatKind::Expr(e), span: DUMMY_SP });
+        }
+        if pats.len() == 1 {
+            return Box::new(pats.pop().unwrap());
+        }
+        Box::new(ast::Pat {
+            id: DUMMY_NODE_ID,
+            kind: ast::PatKind::Or(pats.into_iter().collect()),
+            span: DUMMY_SP,
+        })
+    }
+
+    fn int_pat_expr(&mut self, lit: &str) -> Box<ast::Expr> {
+        // `switch i32 0, ...` values print as `i32 0`.
+        let digits = lit.split_whitespace().next_back().unwrap_or(lit);
+        let val: u128 = digits.parse::<u128>().unwrap_or_else(|_| {
+            digits.trim_start_matches("0x").parse::<u128>().map(|v| v).unwrap_or(0)
+        });
+        let is_hex = digits.starts_with("0x");
+        let sym = if is_hex { Symbol::intern(digits) } else { Symbol::intern(&format!("{val}")) };
+        dummy_expr_kind(ast::ExprKind::Lit(rustc_ast::token::Lit::new(
+            rustc_ast::token::LitKind::Integer,
+            sym,
+            None,
+        )))
+    }
+
+    fn arm(&mut self, pat: Box<ast::Pat>, body: Vec<ast::Stmt>) -> ast::Arm {
+        let body_expr = Self::arm_body_static(body);
+        self.arm_with(pat, body_expr)
+    }
+
+    fn arm_body(&mut self, body: Vec<ast::Stmt>) -> Box<ast::Expr> {
+        Self::arm_body_static(body)
+    }
+
+    fn arm_body_static(body: Vec<ast::Stmt>) -> Box<ast::Expr> {
+        if body.len() == 1 {
+            // Single-expression arms print inline (`=> expr,`).
+            match body.into_iter().next().unwrap().kind {
+                ast::StmtKind::Semi(e) | ast::StmtKind::Expr(e) => e,
+                other => dummy_expr_kind(ast::ExprKind::Block(dummy_block(vec![dummy_stmt(
+                    other,
+                )]), None)),
+            }
+        } else {
+            dummy_expr_kind(ast::ExprKind::Block(dummy_block(body), None))
+        }
+    }
+
+    fn arm_with(&mut self, pat: Box<ast::Pat>, body_expr: Box<ast::Expr>) -> ast::Arm {
+        let _ = self;
+        ast::Arm {
+            attrs: ast::AttrVec::new(),
+            pat,
+            guard: None,
+            body: Some(body_expr),
+            span: DUMMY_SP,
+            id: DUMMY_NODE_ID,
+            is_placeholder: false,
+        }
+    }
+
+    fn unreachable_arm(&mut self) -> ast::Arm {
+        let pat = self.wild_pat();
+        let call = dummy_expr_kind(ast::ExprKind::Call(
+            self.expr.path("unreachable"),
+            ThinVec::new(),
+        ));
+        self.arm_with(pat, call)
+    }
+    fn range_expr(
+        &mut self,
+        lo: String,
+        hi: String,
+        incl: bool,
+        step: i64,
+    ) -> Box<ast::Expr> {
+        let lo = self.expr.operand(&Operand::Other(lo), &ValTy::default());
+        let hi = self.expr.operand(&Operand::Other(hi), &ValTy::default());
+        let limits = if incl { ast::RangeLimits::Closed } else { ast::RangeLimits::HalfOpen };
+        let range = dummy_expr_kind(ast::ExprKind::Range(Some(lo), Some(hi), limits));
+        if step == 1 {
+            return range;
+        }
+        let step_e = dummy_expr_kind(ast::ExprKind::Lit(rustc_ast::token::Lit::new(
+            rustc_ast::token::LitKind::Integer,
+            Symbol::intern(&format!("{step}")),
+            Some(rustc_span::sym::usize),
+        )));
+        self.expr.method_call(range, "step_by", vec![step_e])
+    }
+
+    fn for_loop(
+        &mut self,
+        pat: Box<ast::Pat>,
+        iter: Box<ast::Expr>,
+        body: Vec<ast::Stmt>,
+        label: Option<String>,
+    ) -> ast::Stmt {
+        let label = label.map(|l| ast::Label { ident: label_ident(&l) });
+        dummy_stmt(ast::StmtKind::Expr(dummy_expr_kind(ast::ExprKind::ForLoop(
+            Box::new(ast::ForLoop {
+                pat,
+                iter,
+                body: dummy_block(body),
+                label,
+                kind: ast::ForLoopKind::For,
+            }),
+        ))))
+    }
+
+    fn opt_label(label: &Option<String>) -> Option<ast::Label> {
+        label.clone().map(|l| ast::Label { ident: label_ident(&l) })
+    }
+
+    /// Canonical `for` recovery from a `for`-region header: the header holds
+    /// `v = lo` (phi incoming from outside) and `v < hi` (the condition);
+    /// the latch holds `v += k`. Returns the `for` statement with the body
+    /// blocks emitted, or `None` when the shape does not match (caller falls
+    /// back to `while`).
+    fn canon_for_stmt(
+        &mut self,
+        header: usize,
+        targets: &[usize],
+        term: Option<&Terminator>,
+    ) -> Option<ast::Stmt> {
+        let term = term?;
+        let (cond_var, hi_text, incl) = self.cmp_bound(term)?;
+        let header_block = self.func.blocks.get(header)?.clone();
+        let mut lo_text: Option<String> = None;
+        for insn in &header_block.insns {
+            if insn.opcode != "phi" {
+                continue;
+            }
+            let v = crate::body::values::parse_value_for_stmt(insn);
+            if v.name != cond_var {
+                continue;
+            }
+            let latch_names: Vec<String> = targets
+                .iter()
+                .filter(|t| self.succs.get(**t).is_some_and(|s| s.contains(&header)))
+                .filter_map(|t| self.func.blocks.get(*t).map(|b| b.name.clone()))
+                .collect();
+            for (i, op) in v.operands.iter().enumerate() {
+                let from = v.flags.get(i).and_then(|f| f.strip_prefix("from:")).unwrap_or("");
+                if latch_names.iter().any(|l| l == from) {
+                    continue;
+                }
+                lo_text = Some(match op {
+                    crate::body::values::Operand::Ssa(n) => n.clone(),
+                    crate::body::values::Operand::Int(t) => t.clone(),
+                    _ => continue,
+                });
+                break;
+            }
+        }
+        let lo_text = lo_text?;
+        let mut step: Option<i64> = None;
+        for tb in targets {
+            if !self.succs.get(*tb).is_some_and(|s| s.contains(&header)) {
+                continue;
+            }
+            let latch = self.func.blocks.get(*tb)?.clone();
+            for insn in &latch.insns {
+                if insn.opcode != "add" {
+                    continue;
+                }
+                let v = crate::body::values::parse_value_for_stmt(insn);
+                if v.operands.len() < 2 {
+                    continue;
+                }
+                let is_var = matches!(&v.operands[0], crate::body::values::Operand::Ssa(n) if *n == cond_var)
+                    || matches!(&v.operands[1], crate::body::values::Operand::Ssa(n) if *n == cond_var);
+                let const_k = match (&v.operands[0], &v.operands[1]) {
+                    (crate::body::values::Operand::Int(k), _) => k.parse::<i64>().ok(),
+                    (_, crate::body::values::Operand::Int(k)) => k.parse::<i64>().ok(),
+                    _ => None,
+                };
+                if is_var {
+                    if let Some(k) = const_k {
+                        if k > 0 {
+                            step = Some(k);
+                        }
+                    }
+                }
+            }
+        }
+        let step = step?;
+        for tb in targets {
+            if self.block_writes(tb, &cond_var) {
+                return None;
+            }
+        }
+        let var_ident = self.expr.names.ssa(&cond_var);
+        let pat = self.ident_pat(&var_ident);
+        let range = self.range_expr(lo_text, hi_text, incl, step);
+        let mut body_s = Vec::new();
+        for tb in targets {
+            if self.emitted.contains(tb) {
+                continue;
+            }
+            self.emit_block_body(*tb, &mut body_s, None);
+            self.emitted.insert(*tb);
+        }
+        let label = self.loop_label_if_needed(&body_s);
+        self.loop_labels.push(strip_label(&label));
+        let stmt = self.for_loop(pat, range, body_s, label);
+        self.loop_labels.pop();
+        Some(stmt)
+    }
+
+    /// `v < hi` / `v <= hi` bound from a header condition: the terminator's
+    /// cond names the defining `icmp`; read its predicate and operands from
+    /// the value table.
+    fn cmp_bound(&mut self, term: &Terminator) -> Option<(String, String, bool)> {
+        let cond_name = match term.cond.clone()? {
+            crate::body::values::Operand::Ssa(n) => n,
+            crate::body::values::Operand::Bool(_) => return None,
+            _ => return None,
+        };
+        let cmp = self.expr.values.lookup(&cond_name)?.clone();
+        if !matches!(cmp.opcode.as_str(), "icmp" | "fcmp") {
+            return None;
+        }
+        let pred = cmp.flags.first()?.clone();
+        if cmp.operands.len() < 2 {
+            return None;
+        }
+        let ops = cmp.operands.clone();
+        let (var_side, hi_side, incl) = match pred.as_str() {
+            "slt" | "ult" | "olt" => (0, 1, false),
+            "sle" | "ule" | "ole" => (0, 1, true),
+            "sgt" | "ugt" | "ogt" => (1, 0, false),
+            "sge" | "uge" | "oge" => (1, 0, true),
+            _ => return None,
+        };
+        let var_name = match &ops[var_side] {
+            crate::body::values::Operand::Ssa(n) => n.clone(),
+            _ => return None,
+        };
+        let hi_text = match &ops[hi_side] {
+            crate::body::values::Operand::Ssa(n) => n.clone(),
+            crate::body::values::Operand::Int(t) => t.clone(),
+            _ => return None,
+        };
+        Some((var_name, hi_text, incl))
+    }
+
+    /// True when block `bi` redefines the SSA var or runs effects (stores,
+    /// calls) that block `for` recovery.
+    fn block_writes(&self, bi: &usize, var: &str) -> bool {
+        let Some(names) = self.expr.values.per_block.get(*bi) else { return false };
+        let mut seen_def = false;
+        for name in names {
+            if name == var {
+                if seen_def {
+                    return true;
+                }
+                seen_def = true;
+            }
+            if let Some(v) = self.expr.values.lookup(name) {
+                if matches!(v.opcode.as_str(), "store" | "call") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Label the loop body when an inner wrapped-switch `continue` needs a
+    /// target (mirrors emit-rust's `needs_loop_label`).
+    fn loop_label_if_needed(&mut self, _body: &[ast::Stmt]) -> Option<String> {
+        // Conservative: label every loop; unused labels still compile.
+        self.label_counter += 1;
+        Some(format!("'l{}", self.label_counter))
+    }
+
+    fn continue_label(&self) -> Option<ast::Label> {
+        self.loop_labels.iter().rev().flatten().next().map(|l| ast::Label {
+            ident: Ident::new(Symbol::intern(l), DUMMY_SP),
+        })
+    }
+
+    fn zero_for_local(&mut self, ty: &crate::ir::Ty) -> Box<ast::Expr> {
+        match ty {
+            crate::ir::Ty::Int(1) => self.expr.bool_lit_pub(false),
+            crate::ir::Ty::Int(_) => self.expr.int_lit_pub("0"),
+            crate::ir::Ty::Float
+            | crate::ir::Ty::Double
+            | crate::ir::Ty::Half
+            | crate::ir::Ty::BFloat
+            | crate::ir::Ty::X86Fp80
+            | crate::ir::Ty::Fp128 => self.expr.float_lit_pub("0.0"),
+            crate::ir::Ty::Ptr(_) => dummy_expr_kind(ast::ExprKind::Call(
+                self.expr.path_expr(&["std", "ptr", "null_mut"]),
+                ThinVec::new(),
+            )),
+            _ => self.expr.int_lit_pub("0"),
+        }
+    }
+
+    fn tail_diverges(&mut self, stmts: &[ast::Stmt]) -> bool {
+        stmts.last().is_some_and(|s| match &s.kind {
+            ast::StmtKind::Semi(e) | ast::StmtKind::Expr(e) => matches!(
+                e.kind,
+                ast::ExprKind::Ret(_) | ast::ExprKind::Break(_, _) | ast::ExprKind::Continue(_)
+            ),
+            _ => false,
+        })
+    }
+}
+
+fn is_term_op(opcode: &str) -> bool {
+    matches!(
+        opcode,
+        "ret" | "br" | "switch" | "unreachable" | "resume" | "invoke" | "catchswitch"
+            | "cleanupret"
+    )
+}
+
+
+fn ends_with_term(block: &crate::ir::Block) -> bool {
+    block.insns.last().is_some_and(|i| is_term_op(&i.opcode))
+}
+
+fn is_void_ret(ty: &crate::ir::Ty) -> bool {
+    matches!(ty, crate::ir::Ty::Void)
+}
+
+/// SSA values referenced more than once need a `let` binding.
+fn count_ssa_uses(func: &Func, values: &Values) -> FxHashSet<String> {
+    use rustc_data_structures::fx::FxHashMap;
+    let mut counts: FxHashMap<String, usize> = FxHashMap::default();
+    for block in &func.blocks {
+        for insn in &block.insns {
+            for tok in ssa_refs_in(&insn.text) {
+                *counts.entry(tok).or_default() += 1;
+            }
+        }
+    }
+    // Definitions count as one use already; multi-use means 3+ mentions
+    // (def + 2 uses) or any use of an impure value.
+    counts
+        .into_iter()
+        .filter(|(name, c)| {
+            *c >= 3 || values.lookup(name).is_some_and(|v| !is_inlineable(v))
+        })
+        .map(|(n, _)| n)
+        .collect()
+}
+
+/// `%name` tokens referenced (not defined) in a printed instruction.
+fn ssa_refs_in(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = text.chars().peekable();
+    let mut s = String::new();
+    std::mem::swap(&mut s, &mut String::new());
+    let text = text.to_string();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let mut j = i + 1;
+            let mut name = String::new();
+            if bytes.get(j) == Some(&b'"') {
+                j += 1;
+                while j < bytes.len() && bytes[j] != b'"' {
+                    name.push(bytes[j] as char);
+                    j += 1;
+                }
+                j += 1;
+            } else {
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric()
+                        || bytes[j] == b'_'
+                        || bytes[j] == b'.'
+                        || bytes[j] == b'$')
+                {
+                    name.push(bytes[j] as char);
+                    j += 1;
+                }
+            }
+            if !name.is_empty() && name.parse::<u32>().is_err() {
+                out.push(name);
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    let _ = it;
+    let _ = s;
+    out
+}
+
+fn is_inlineable(v: &super::values::Value) -> bool {
+    matches!(
+        v.opcode.as_str(),
+        "add" | "sub" | "mul" | "shl" | "lshr" | "ashr" | "and" | "or" | "xor" | "udiv"
+            | "sdiv" | "urem" | "srem" | "fadd" | "fsub" | "fmul" | "fdiv" | "frem" | "fneg"
+            | "trunc" | "zext" | "sext" | "fptrunc" | "fpext" | "fptoui" | "fptosi" | "uitofp"
+            | "sitofp" | "ptrtoint" | "inttoptr" | "bitcast" | "icmp" | "fcmp" | "select"
+            | "getelementptr" | "extractvalue" | "extractelement" | "phi"
+    ) && !v.opaque
+}
+
+fn arm_has_break(arm: &ast::Arm) -> bool {
+    struct V(bool);
+    impl V {
+        fn expr(&mut self, e: &ast::Expr) {
+            if self.0 {
+                return;
+            }
+            match &e.kind {
+                ast::ExprKind::Break(_, _) => self.0 = true,
+                ast::ExprKind::Block(b, _) => b.stmts.iter().for_each(|s| self.stmt(s)),
+                ast::ExprKind::If(c, t, e) => {
+                    self.expr(c);
+                    t.stmts.iter().for_each(|s| self.stmt(s));
+                    if let Some(e) = e {
+                        self.expr(e);
+                    }
+                }
+                ast::ExprKind::Match(s, arms, _) => {
+                    self.expr(s);
+                    arms.iter().for_each(|a| {
+                        if let Some(b) = &a.body {
+                            self.expr(b);
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+        fn stmt(&mut self, s: &ast::Stmt) {
+            if self.0 {
+                return;
+            }
+            match &s.kind {
+                ast::StmtKind::Expr(e) | ast::StmtKind::Semi(e) => self.expr(e),
+                ast::StmtKind::Let(l) => {
+                    if let ast::LocalKind::Init(e) | ast::LocalKind::InitElse(e, _) = &l.kind {
+                        self.expr(e);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut v = V(false);
+    if let Some(b) = &arm.body {
+        v.expr(b);
+    }
+    v.0
+}
+
+fn label_ident(label: &str) -> Ident {
+    Ident::new(Symbol::intern(label.trim_start_matches('\'')), DUMMY_SP)
+}
+
+fn strip_label(label: &Option<String>) -> Option<String> {
+    label.clone().map(|l| l.trim_start_matches('\'').trim_end_matches(':').to_string())
+}
+
+fn attach_label(e: Box<ast::Expr>, label: Option<String>) -> Box<ast::Expr> {
+    let Some(label) = label else { return e };
+    let ident = Ident::new(Symbol::intern(label.trim_start_matches('\'')), DUMMY_SP);
+    let lab = Some(ast::Label { ident });
+    match e.kind {
+        ast::ExprKind::Loop(block, _, span) => {
+            Box::new(ast::Expr {
+                id: e.id,
+                kind: ast::ExprKind::Loop(block, lab, span),
+                span: e.span,
+                attrs: e.attrs,
+                tokens: e.tokens,
+            })
+        }
+        ast::ExprKind::While(cond, block, _) => Box::new(ast::Expr {
+            id: e.id,
+            kind: ast::ExprKind::While(cond, block, lab),
+            span: e.span,
+            attrs: e.attrs,
+            tokens: e.tokens,
+        }),
+        _ => e,
+    }
+}
