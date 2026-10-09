@@ -462,6 +462,18 @@ impl<'a> FlowCx<'a> {
             None => return,
         };
         let values = self.expr.values.per_block.get(bi).cloned().unwrap_or_default();
+        // Pre-mint idents for operands defined earlier in this block: when
+        // `call f(%11)` lowers before `%11`'s own `let`, the operand must
+        // still reuse the definition's ident, not a fresh lookalike.
+        for name in &values {
+            let Some(v) = self.expr.values.lookup(name).cloned() else { continue };
+            for op in &v.operands {
+                if let crate::body::values::Operand::Ssa(n) = op {
+                    let n = n.clone();
+                    self.resolve_ssa(&n);
+                }
+            }
+        }
         // Bind multi-use / impure SSA values first (`let` prelude), so every
         // later `tmp_N`/`v_` reference resolves. Loads, calls, and other
         // impure values always bind: their inline form (`unsafe { .. }`)
@@ -491,8 +503,8 @@ impl<'a> FlowCx<'a> {
                     self.defined.insert(name.clone());
                 }
                 "call" if v.ty.is_void => {
-                    // Void calls bind no name: emit the effect only, so no
-                    // `v__badref_` ident is ever minted for them.
+                    // Void calls bind no name: bare statement, never
+                    // `let v__badref_ = ...`.
                     let e = self.expr.call_expr(&v);
                     out.push(semi(self.expr.wrap_unsafe_expr(e, &v)));
                     self.defined.insert(name.clone());
