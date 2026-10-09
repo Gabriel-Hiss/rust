@@ -1,7 +1,7 @@
 //! IR -> `rustc_ast` lowering driven by the `types`/`body` builders.
 
 use rustc_ast::ast::{self, AttrVec, DUMMY_NODE_ID};
-use rustc_span::{DUMMY_SP, Ident, Symbol};
+use rustc_span::{DUMMY_SP, Ident, Symbol, sym};
 use thin_vec::ThinVec;
 
 use crate::ir::{DiTy, Func, Module, Ty};
@@ -130,22 +130,48 @@ pub(crate) fn lower_module(
 fn lower_func(f: &Func, types: &mut impl TypeBuilder, bodies: &mut impl BodyBuilder) -> ast::Item {
     let di = di_sig(f);
     let name = f.di_name.as_deref().unwrap_or(&f.name);
+    let sig = fn_sig(f, types, &di);
     let body = if f.is_decl { None } else { Some(Box::new(bodies.body(f, types))) };
+    let function = Box::new(ast::Fn {
+        defaultness: ast::Defaultness::Final(DUMMY_SP),
+        ident: ident(name),
+        generics: ast::Generics::default(),
+        sig,
+        contract: None,
+        define_opaque: None,
+        body,
+        eii_impl: None,
+    });
+    let kind = if f.is_decl {
+        let foreign = ast::ForeignItem {
+            attrs: AttrVec::new(),
+            id: DUMMY_NODE_ID,
+            span: DUMMY_SP,
+            vis: ast::Visibility { span: DUMMY_SP, kind: ast::VisibilityKind::Public },
+            kind: ast::ForeignItemKind::Fn(function),
+            tokens: None,
+        };
+        ast::ItemKind::ForeignMod(ast::ForeignMod {
+            extern_span: DUMMY_SP,
+            safety: ast::Safety::Unsafe(DUMMY_SP),
+            abi: Some(ast::StrLit {
+                symbol: sym::C,
+                suffix: None,
+                symbol_unescaped: sym::C,
+                style: ast::StrStyle::Cooked,
+                span: DUMMY_SP,
+            }),
+            items: ThinVec::from_iter([Box::new(foreign)]),
+        })
+    } else {
+        ast::ItemKind::Fn(function)
+    };
     ast::Item {
         attrs: AttrVec::new(),
         id: DUMMY_NODE_ID,
         span: DUMMY_SP,
         vis: ast::Visibility { span: DUMMY_SP, kind: ast::VisibilityKind::Public },
-        kind: ast::ItemKind::Fn(Box::new(ast::Fn {
-            defaultness: ast::Defaultness::Final(DUMMY_SP),
-            ident: ident(name),
-            generics: ast::Generics::default(),
-            sig: fn_sig(f, types, &di),
-            contract: None,
-            define_opaque: None,
-            body,
-            eii_impl: None,
-        })),
+        kind,
         tokens: None,
     }
 }
