@@ -104,7 +104,7 @@ impl Types {
     /// this covers the whole module). Body builders use this with
     /// [`layout::EnumShape::variant_names`] to emit `Type::Variant`
     /// constructors for `insertvalue`-built aggregates.
-    pub fn enums(&self) -> &[layout::EnumShape] {
+    pub(crate) fn enums(&self) -> &[layout::EnumShape] {
         self.cx.as_ref().map(|cx| cx.enums()).unwrap_or(&[])
     }
 
