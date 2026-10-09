@@ -401,6 +401,17 @@ pub fn enum_ctor(shape: &layout::EnumShape, disc: i128) -> Option<(String, Strin
     let payload = shape_variant_payload(shape, idx);
     Some((shape.type_name().to_string(), variant, payload))
 }
+/// Index into `variant_names` for a discriminant value. Tagged enums use
+/// exact stored discriminants; niche options map 0 -> `None`, nonzero ->
+/// `Some`.
+fn shape_variant_index(shape: &layout::EnumShape, disc: i128) -> Option<usize> {
+    match shape {
+        layout::EnumShape::NicheOption { .. } => Some(if disc == 0 { 0 } else { 1 }),
+        layout::EnumShape::Tagged { variants, .. } => {
+            variants.iter().position(|(_, _, d)| *d == Some(disc))
+        }
+    }
+}
 
 /// Declared field type of variant `idx` (`None` for unit variants).
 fn shape_variant_payload(shape: &layout::EnumShape, idx: usize) -> Option<ast::Ty> {
