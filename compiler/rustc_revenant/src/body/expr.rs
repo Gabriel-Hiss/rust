@@ -717,15 +717,24 @@ impl<'a> ExprCx<'a> {
             let payload = self.operand(&elt, &v.op_ty);
             if let Some(item) = self.enum_ret.clone() {
                 if let Some(tag) = insert_tag(&v.operands[0]) {
-                    // Ask the type builder first (knows registered shapes);
-                    // fall back to the conventional Ok/Err mapping.
-                    let variant = self
-                        .types
-                        .enum_ctor(&item, tag as i128)
-                        .map(|(_, variant)| variant)
-                        .unwrap_or_else(|| {
-                            if tag == 0 { "Ok".to_string() } else { "Err".to_string() }
-                        });
+                    // Ask the type builder first (knows registered shapes and
+                    // the declared payload type); fall back to the
+                    // conventional Ok/Err mapping with no cast.
+                    let (variant, payload_ty) = match self.types.enum_ctor(&item, tag as i128) {
+                        Some((_, variant, payload_ty)) => (variant, payload_ty),
+                        None => (
+                            if tag == 0 { "Ok".to_string() } else { "Err".to_string() },
+                            None,
+                        ),
+                    };
+                    // Cast scalar-integer payloads to the declared variant
+                    // type (`x: u64` into `Ok(i64)` needs `x as i64`).
+                    let payload = match payload_ty {
+                        Some(ty) if is_int_cast_target(&ty) => dummy_expr_kind(
+                            ast::ExprKind::Cast(payload, Box::new(ty)),
+                        ),
+                        _ => payload,
+                    };
                     let f = self.path_expr(&[&item, &variant]);
                     return dummy_expr_kind(ast::ExprKind::Call(f, [payload].into_iter().collect()));
                 }
@@ -960,6 +969,24 @@ fn insert_tag(base: &Operand) -> Option<i64> {
     let digits = first.split_whitespace().next_back()?;
     digits.parse::<i64>().ok()
 }
+
+/// True when `ty` is a plain integer path (`i32`/`u64`/...) that an integer
+/// payload can `as`-cast to. Guards the enum payload cast so aggregate or
+/// pointer payloads never get a bogus `as`.
+fn is_int_cast_target(ty: &ast::Ty) -> bool {
+    if let ast::TyKind::Path(None, path) = &ty.kind {
+        if let Some(name) = path.as_single_argless_ident() {
+            let s = name.as_str();
+            return matches!(
+                s,
+                "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
+                    | "u128" | "usize"
+            );
+        }
+    }
+    false
+}
+
 fn is_pure_value(v: &Value) -> bool {
     matches!(
         v.opcode.as_str(),

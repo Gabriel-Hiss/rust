@@ -928,12 +928,37 @@ impl<'a> FlowCx<'a> {
 
     fn tail_diverges(&mut self, stmts: &[ast::Stmt]) -> bool {
         stmts.last().is_some_and(|s| match &s.kind {
-            ast::StmtKind::Semi(e) | ast::StmtKind::Expr(e) => matches!(
-                e.kind,
-                ast::ExprKind::Ret(_) | ast::ExprKind::Break(_, _) | ast::ExprKind::Continue(_)
-            ),
+            ast::StmtKind::Semi(e) | ast::StmtKind::Expr(e) => Self::expr_diverges(e),
             _ => false,
         })
+    }
+
+    /// An expression diverges when control cannot fall through it: `return`,
+    /// `break`/`continue`, an `if` whose then-branch and else-branch both
+    /// diverge, or a block/match/loop whose every path diverges.
+    fn expr_diverges(e: &ast::Expr) -> bool {
+        match &e.kind {
+            ast::ExprKind::Ret(_) | ast::ExprKind::Break(_, _) | ast::ExprKind::Continue(_) => true,
+            ast::ExprKind::If(_, then, els) => {
+                let then_div = then.stmts.last().is_some_and(|s| match &s.kind {
+                    ast::StmtKind::Semi(e) | ast::StmtKind::Expr(e) => Self::expr_diverges(e),
+                    _ => false,
+                });
+                match els {
+                    Some(el) => then_div && Self::expr_diverges(el),
+                    None => false,
+                }
+            }
+            ast::ExprKind::Block(b, _) => b.stmts.last().is_some_and(|s| match &s.kind {
+                ast::StmtKind::Semi(e) | ast::StmtKind::Expr(e) => Self::expr_diverges(e),
+                _ => false,
+            }),
+            ast::ExprKind::Match(_, arms, _) => !arms.is_empty() && arms.iter().all(|a| {
+                a.body.as_ref().is_some_and(|b| Self::expr_diverges(b))
+            }),
+            ast::ExprKind::Loop(_, _, _) => true,
+            _ => false,
+        }
     }
 }
 
