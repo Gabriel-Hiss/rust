@@ -40,6 +40,7 @@ DEFAULT_RUSTC = (
     / "rustc.exe"
 )
 DEFAULT_SYSROOT = REPO / "rust" / "build" / "host" / "stage1"
+DEFAULT_LIBDB = REPO / "target" / "fidelity-tools" / "libdb.json"
 
 
 def clean_env() -> dict[str, str]:
@@ -50,9 +51,11 @@ def clean_env() -> dict[str, str]:
     return env
 
 
-def list_functions(decompile: Path, pe: Path, env: dict[str, str]) -> list[str]:
+def list_functions(
+    decompile: Path, pe: Path, libdb: Path, env: dict[str, str]
+) -> list[str]:
     out = subprocess.run(
-        [str(decompile), str(pe), "--list"],
+        [str(decompile), "--libdb", str(libdb), str(pe), "--list"],
         capture_output=True, text=True, env=env, check=False,
     )
     if out.returncode != 0:
@@ -90,8 +93,8 @@ def one(va: str, args: argparse.Namespace, env: dict[str, str]) -> dict:
     rec: dict = {"va": va, "emit_ok": False, "compile_ok": False, "errors": []}
 
     emit = subprocess.run(
-        [str(args.decompile), str(args.pe_copy), "--emit", "ir-raw",
-         "--func", va, "-o", str(base)],
+        [str(args.decompile), "--libdb", str(args.libdb), str(args.pe_copy),
+         "--emit", "ir-raw", "--func", va, "-o", str(base)],
         capture_output=True, text=True, env=env, check=False,
     )
     raw_ll = base.with_name(base.name + ".ir-raw.ll")
@@ -136,6 +139,7 @@ def main() -> int:
     ap.add_argument("--decompile", type=Path, default=DEFAULT_DECOMPILE)
     ap.add_argument("--rustc", type=Path, default=DEFAULT_RUSTC)
     ap.add_argument("--sysroot", type=Path, default=DEFAULT_SYSROOT)
+    ap.add_argument("--libdb", type=Path, default=DEFAULT_LIBDB)
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--min-rate", type=float, default=0.99)
     args = ap.parse_args()
@@ -144,6 +148,8 @@ def main() -> int:
         ap.error(f"decompiler not found: {args.decompile}")
     if not args.rustc.is_file():
         ap.error(f"stage-1 rustc not found: {args.rustc}")
+    if not args.libdb.is_file():
+        ap.error(f"static-library database not found: {args.libdb}")
     if not args.pe.is_file():
         ap.error(f"PE not found: {args.pe}")
 
@@ -164,7 +170,7 @@ def main() -> int:
     args.out = scratch
 
     env = clean_env()
-    vas = list_functions(args.decompile, args.pe_copy, env)
+    vas = list_functions(args.decompile, args.pe_copy, args.libdb, env)
     rng = random.Random(args.seed)
     sample = rng.sample(vas, min(args.n, len(vas)))
     (scratch / "sample.txt").write_text("\n".join(sample) + "\n", encoding="utf-8")
