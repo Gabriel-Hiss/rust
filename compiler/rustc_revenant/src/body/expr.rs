@@ -755,6 +755,7 @@ impl<'a> ExprCx<'a> {
         }
         // The IR's opaque pointer may be a field address or an integer
         // absolute VA. Cast it to the load's result type before dereferencing.
+        let ptr = self.operand(&ops[0].clone(), &ValTy::parse("ptr"));
         let ptr = dummy_expr_kind(ast::ExprKind::Cast(
             ptr,
             Box::new(self.ptr_to(&v.ty, false)),
