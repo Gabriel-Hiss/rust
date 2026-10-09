@@ -87,11 +87,15 @@ struct Types {
     /// the printer its own generator; IDs only need uniqueness within this
     /// builder, so a local generator is fine.
     attr_gen: AttrIdGenerator,
+    /// Enum shapes retained across the `preamble_items` drain: `finish`
+    /// consumes the collector and `cx` is reset, so `enum_ctor` (called by
+    /// the body builder afterwards) queries this snapshot instead.
+    enum_shapes: Vec<layout::EnumShape>,
 }
 
 impl Default for Types {
     fn default() -> Self {
-        Types { cx: None, attr_gen: AttrIdGenerator::new() }
+        Types { cx: None, attr_gen: AttrIdGenerator::new(), enum_shapes: Vec::new() }
     }
 }
 
@@ -105,7 +109,13 @@ impl Types {
     /// [`layout::EnumShape::variant_names`] to emit `Type::Variant`
     /// constructors for `insertvalue`-built aggregates.
     pub(crate) fn enums(&self) -> &[layout::EnumShape] {
-        self.cx.as_ref().map(|cx| cx.enums()).unwrap_or(&[])
+        // After `preamble_items` the collector is drained and reset; the
+        // snapshot holds the module's shapes from then on.
+        if self.enum_shapes.is_empty() {
+            self.cx.as_ref().map(|cx| cx.enums()).unwrap_or(&[])
+        } else {
+            &self.enum_shapes
+        }
     }
 
     /// Lower with an explicit collector (used for preamble pre-registration
@@ -285,6 +295,9 @@ impl TypeBuilder for Types {
             }
         }
         let cx = self.cx.take().unwrap_or_else(LayoutCx::new);
+        // Snapshot enum shapes before `finish` consumes the collector:
+        // the body builder's `enum_ctor` calls come after this drain.
+        self.enum_shapes = cx.enums().to_vec();
         let mut out = cx.finish(&self.attr_gen);
         out.splice(0..0, items);
         self.cx = Some(LayoutCx::new());
