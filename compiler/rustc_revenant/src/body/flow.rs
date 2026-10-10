@@ -1726,9 +1726,12 @@ fn body_needs_label(stmts: &[ast::Stmt]) -> bool {
                         }
                     });
                 }
-                ast::ExprKind::While(c, b, _) | ast::ExprKind::Loop(b, _, _) => {
+                ast::ExprKind::While(c, b, _) => {
                     self.expr(c);
                     b.stmts.iter().for_each(|s| self.stmt(s));
+                }
+                ast::ExprKind::Loop(b, _, _) => {
+                    self.expr(b);
                 }
                 _ => {}
             }
