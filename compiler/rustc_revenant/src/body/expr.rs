@@ -966,6 +966,9 @@ impl<'a> ExprCx<'a> {
         }
         let args: Vec<Box<ast::Expr>> =
             v.operands.iter().map(|o| self.operand(o, &ValTy::default())).collect();
+        // Strip `f_` prefix from callee names: LLVM uses `@f_sub_...` for
+        // functions but the Rust definition uses `sub_...` (no `f_` prefix).
+        let callee = callee.strip_prefix("f_").unwrap_or(&callee).to_string();
         let name = sanitize_owned(&callee);
         if callee.starts_with("llvm.") && !v.opaque {
             return self.intrinsic(&callee, args, v);
