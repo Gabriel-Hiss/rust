@@ -350,7 +350,7 @@ impl<'a> ExprCx<'a> {
             digits.parse::<u128>().unwrap_or(0)
         };
         if neg {
-            let lit = self.int_lit_suffixed(val, sym::i128);
+            let lit = self.int_lit_suffixed(val, sym::i8);
             let neg = dummy_expr_kind(ast::ExprKind::Unary(ast::UnOp::Neg, lit));
             return dummy_expr_kind(ast::ExprKind::Paren(neg));
         }
