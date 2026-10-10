@@ -148,13 +148,18 @@ impl<'a> FlowCx<'a> {
                 .lookup(&name)
                 .map(|value| (value.opcode.clone(), value.ty.clone()))
                 .unwrap_or_default();
+            // Signedness for the hoisted binding comes from DI when the
+            // defining value names a local/param slot; otherwise unsigned.
+            // Without this, `i32` results hoist as `u32` and later `as i32`
+            // casts disagree with the declared type (leaf-locals E0308).
+            let signed = self.value_signed(&name, &value_ty);
             let scalar = matches!(value_opcode.as_str(), "call" | "invoke")
                 && (value_ty.is_ptr
                     || value_ty.is_float
                     || value_ty.is_bool
                     || value_ty.int_bits.is_some());
             let declaration = if scalar {
-                let ty = self.expr.scalar_ty(&value_ty);
+                let ty = self.expr.scalar_ty_signed(&value_ty, signed);
                 let zero = self.zero_for_val_ty(&value_ty);
                 self.let_mut(&ident, ty, zero)
             } else {
@@ -330,6 +335,8 @@ impl<'a> FlowCx<'a> {
             self.emit_block_body(*tb, &mut body_s, None);
             self.emitted.insert(*tb);
         }
+        // Labels only when the body references them (a `continue`/`break`
+        // targeting this loop); otherwise the printer warns `unused_labels`.
         let label = self.loop_label_if_needed(&body_s);
         self.loop_labels.push(strip_label(&label));
         let body = dummy_block(body_s);
@@ -480,12 +487,14 @@ impl<'a> FlowCx<'a> {
         let mut then_s = Vec::new();
         if t_bi < self.func.blocks.len() {
             self.emit_block_body(t_bi, &mut then_s, merge);
+            self.emit_block_terminator(t_bi, &mut then_s);
             self.emitted.insert(t_bi);
         }
         let then = dummy_block(then_s);
         let els = if f_bi < self.func.blocks.len() && Some(f_bi) != merge {
             let mut s = Vec::new();
             self.emit_block_body(f_bi, &mut s, merge);
+            self.emit_block_terminator(f_bi, &mut s);
             self.emitted.insert(f_bi);
             // `else if` chains stay as nested blocks (the pretty printer
             // renders them readably without special-casing).
@@ -870,6 +879,58 @@ impl<'a> FlowCx<'a> {
         self.succs.get(bi)?.iter().find(|s| self.preds.get(**s).is_some_and(|p| p.len() > 1)).copied()
     }
 
+    /// Signedness for a hoisted SSA value: when the defining value's operands
+    /// name a local/param slot, read that slot's DI type encoding; else None
+    /// (unsigned default). Covers `ret`/`call` results fed by DI-typed slots.
+    fn value_signed(&self, name: &str, ty: &crate::body::values::ValTy) -> Option<bool> {
+        if ty.int_bits.is_none() || ty.is_bool {
+            return None;
+        }
+        let v = self.expr.values.lookup(name)?.clone();
+        // Walk SSA operands to a named slot (param index, IR name, alloca).
+        let mut stack: Vec<String> = v
+            .operands
+            .iter()
+            .filter_map(|o| match o {
+                crate::body::values::Operand::Ssa(n) => Some(n.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut seen = rustc_data_structures::fx::FxHashSet::default();
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            // Param slot: positional, IR name, or DI name.
+            for p in &self.func.params {
+                let is_slot = p.name.as_deref() == Some(cur.as_str())
+                    || p.di_name.as_deref() == Some(cur.as_str());
+                if is_slot {
+                    if let Some(s) = crate::body::expr::ExprCx::di_signed(&p.di_ty) {
+                        return Some(s);
+                    }
+                }
+            }
+            // Alloca slot: DI type on the local.
+            for l in &self.func.locals {
+                if l.name == cur {
+                    if let Some(s) = crate::body::expr::ExprCx::di_signed(&l.di_ty) {
+                        return Some(s);
+                    }
+                }
+            }
+            // Recurse through one defining value (bounded by `seen`).
+            if let Some(def) = self.expr.values.lookup(&cur) {
+                for o in &def.operands {
+                    if let crate::body::values::Operand::Ssa(n) = o {
+                        stack.push(n.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Resolve an SSA operand name to its emitted ident: params (positional
     /// `%N`, IR name, or DI name) and locals/aliases first, else the fresh
     /// `v_`/`tmp` name from the body table.
@@ -1171,7 +1232,9 @@ impl<'a> FlowCx<'a> {
         }
         // The `for` pattern binds the induction variable: mark it defined so
         // body references read the pattern ident instead of inlining the
-        // phi's first incoming value.
+        // phi's first incoming value. The latch's `v += k` step is owned by
+        // the `for` head: skip latch blocks' step bindings (their `let`
+        // would redeclare the pattern ident and mistype it as E0282).
         let var_ident = self.expr.names.ssa(&cond_var);
         self.expr.defined.insert(cond_var.clone());
         let pat = self.ident_pat(&var_ident);
@@ -1179,6 +1242,13 @@ impl<'a> FlowCx<'a> {
         let mut body_s = Vec::new();
         for tb in targets {
             if self.emitted.contains(tb) {
+                continue;
+            }
+            // Latch blocks hold only the step (`v = v + k`) and the
+            // back-edge: their body is subsumed by the range. Mark emitted
+            // without emitting so the step's `let` never shadows the pattern.
+            if self.succs.get(*tb).is_some_and(|s| s.contains(&header)) {
+                self.emitted.insert(*tb);
                 continue;
             }
             self.emit_block_body(*tb, &mut body_s, None);
@@ -1249,10 +1319,15 @@ impl<'a> FlowCx<'a> {
         false
     }
 
-    /// Label the loop body when an inner wrapped-switch `continue` needs a
-    /// target (mirrors emit-rust's `needs_loop_label`).
-    fn loop_label_if_needed(&mut self, _body: &[ast::Stmt]) -> Option<String> {
-        // Conservative: label every loop; unused labels still compile.
+    /// Label the loop body only when something inside needs it: a
+    /// `continue`/`break` without a label binds the innermost loop anyway,
+    /// but wrapped-switch continues carry an explicit label. Scan the
+    /// already-emitted body for labeled control flow; otherwise emit no
+    /// label (avoids `unused_labels` warnings).
+    fn loop_label_if_needed(&mut self, body: &[ast::Stmt]) -> Option<String> {
+        if !body_needs_label(body) {
+            return None;
+        }
         self.label_counter += 1;
         Some(format!("'l{}", self.label_counter))
     }
@@ -1361,7 +1436,7 @@ fn count_ssa_uses(func: &Func, values: &Values) -> FxHashSet<String> {
     let mut counts: FxHashMap<String, usize> = FxHashMap::default();
     for block in &func.blocks {
         for insn in &block.insns {
-            for tok in ssa_refs_in(&insn.text) {
+            for tok in ssa_refs_in(&insn.text, func.params.len()) {
                 *counts.entry(tok).or_default() += 1;
             }
         }
@@ -1379,7 +1454,7 @@ fn count_ssa_uses(func: &Func, values: &Values) -> FxHashSet<String> {
     let mut cross_block: FxHashSet<String> = FxHashSet::default();
     for (bi, block) in func.blocks.iter().enumerate() {
         for insn in &block.insns {
-            for tok in ssa_refs_in(&insn.text) {
+            for tok in ssa_refs_in(&insn.text, func.params.len()) {
                 if def_block.get(&tok).is_some_and(|d| *d != bi) {
                     cross_block.insert(tok);
                 }
@@ -1398,14 +1473,16 @@ fn count_ssa_uses(func: &Func, values: &Values) -> FxHashSet<String> {
 }
 
 /// `%name` tokens referenced (not defined) in a printed instruction.
-fn ssa_refs_in(text: &str) -> Vec<String> {
+/// Numeric names below `n_params` are positional parameters, not SSA values;
+/// numeric names at/above it are real temporaries (`%37`) and must count.
+fn ssa_refs_in(text: &str, n_params: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut it = text.chars().peekable();
     let mut s = String::new();
     std::mem::swap(&mut s, &mut String::new());
     let text = text.to_string();
     let bytes = text.as_bytes();
-    let mut i = 0;
+    let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let mut j = i + 1;
@@ -1428,7 +1505,7 @@ fn ssa_refs_in(text: &str) -> Vec<String> {
                     j += 1;
                 }
             }
-            if !name.is_empty() && name.parse::<u32>().is_err() {
+            if !name.is_empty() && keep_ssa_name(&name, n_params) {
                 out.push(name);
             }
             i = j;
@@ -1441,9 +1518,18 @@ fn ssa_refs_in(text: &str) -> Vec<String> {
     out
 }
 
+/// Keep an SSA token for use-counting: drop positional parameters (`%N`
+/// with `N < n_params`), keep everything else including numeric
+/// temporaries (`%37` with `37 >= n_params`).
+fn keep_ssa_name(name: &str, n_params: usize) -> bool {
+    match name.parse::<usize>() {
+        Ok(n) => n >= n_params,
+        Err(_) => true,
+    }
+}
+
 fn is_inlineable(v: &super::values::Value) -> bool {
     matches!(
-        v.opcode.as_str(),
         "add" | "sub" | "mul" | "shl" | "lshr" | "ashr" | "and" | "or" | "xor" | "udiv"
             | "sdiv" | "urem" | "srem" | "fadd" | "fsub" | "fmul" | "fdiv" | "frem" | "fneg"
             | "trunc" | "zext" | "sext" | "fptrunc" | "fpext" | "fptoui" | "fptosi" | "uitofp"
@@ -1587,4 +1673,60 @@ fn bound_operand(text: &str) -> Operand {
         return Operand::Null;
     }
     Operand::Ssa(t.to_string())
+}
+/// True when emitted statements contain an explicitly labeled `break` or
+/// `continue` (which needs a loop label to target). Plain unlabeled
+/// control flow binds the innermost loop without one.
+fn body_needs_label(stmts: &[ast::Stmt]) -> bool {
+    struct V(bool);
+    impl V {
+        fn expr(&mut self, e: &ast::Expr) {
+            if self.0 {
+                return;
+            }
+            match &e.kind {
+                ast::ExprKind::Break(Some(_), _) | ast::ExprKind::Continue(Some(_)) => {
+                    self.0 = true;
+                }
+                ast::ExprKind::Block(b, _) => b.stmts.iter().for_each(|s| self.stmt(s)),
+                ast::ExprKind::If(c, t, e) => {
+                    self.expr(c);
+                    t.stmts.iter().for_each(|s| self.stmt(s));
+                    if let Some(e) = e {
+                        self.expr(e);
+                    }
+                }
+                ast::ExprKind::Match(s, arms, _) => {
+                    self.expr(s);
+                    arms.iter().for_each(|a| {
+                        if let Some(b) = &a.body {
+                            self.expr(b);
+                        }
+                    });
+                }
+                ast::ExprKind::While(c, b, _) | ast::ExprKind::Loop(b, _, _) => {
+                    self.expr(c);
+                    b.stmts.iter().for_each(|s| self.stmt(s));
+                }
+                _ => {}
+            }
+        }
+        fn stmt(&mut self, s: &ast::Stmt) {
+            if self.0 {
+                return;
+            }
+            match &s.kind {
+                ast::StmtKind::Expr(e) | ast::StmtKind::Semi(e) => self.expr(e),
+                ast::StmtKind::Let(l) => {
+                    if let ast::LocalKind::Init(e) | ast::LocalKind::InitElse(e, _) = &l.kind {
+                        self.expr(e);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut v = V(false);
+    stmts.iter().for_each(|s| v.stmt(s));
+    v.0
 }

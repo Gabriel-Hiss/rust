@@ -1230,6 +1230,13 @@ impl<'a> ExprCx<'a> {
     }
 
     pub(crate) fn scalar_ty(&mut self, ty: &ValTy) -> ast::Ty {
+        self.scalar_ty_signed(ty, None)
+    }
+
+    /// Scalar type with DI signedness override: IR integers are signless, so
+    /// callers pass the debug-info type when known (`Some(true)` signed,
+    /// `Some(false)` unsigned); `None` keeps the legacy unsigned default.
+    pub(crate) fn scalar_ty_signed(&mut self, ty: &ValTy, signed: Option<bool>) -> ast::Ty {
         if ty.is_bool {
             return self.named_ty("bool");
         }
@@ -1248,14 +1255,32 @@ impl<'a> ExprCx<'a> {
         }
         let name = match ty.int_bits.map(snap_bits) {
             Some(1) => "bool",
-            Some(8) => "u8",
-            Some(16) => "u16",
-            Some(32) => "u32",
-            Some(64) => "u64",
-            Some(128) => "u128",
-            _ => "u64",
+            Some(8) => if signed.unwrap_or(false) { "i8" } else { "u8" },
+            Some(16) => if signed.unwrap_or(false) { "i16" } else { "u16" },
+            Some(32) => if signed.unwrap_or(false) { "i32" } else { "u32" },
+            Some(64) => if signed.unwrap_or(false) { "i64" } else { "u64" },
+            Some(128) => if signed.unwrap_or(false) { "i128" } else { "u128" },
+            _ => if signed.unwrap_or(false) { "i64" } else { "u64" },
         };
         self.named_ty(name)
+    }
+
+    /// Signedness of a value from its debug-info type: `Some(true)` signed,
+    /// `Some(false)` unsigned, `None` unknown (caller keeps unsigned).
+    /// Follows typedef/derived chains to the basic type encoding.
+    pub(crate) fn di_signed(di: &crate::ir::DiTy) -> Option<bool> {
+        match di {
+            crate::ir::DiTy::Basic { encoding, .. } => match *encoding {
+                0x05 | 0x06 => Some(true),
+                0x07 | 0x08 => Some(false),
+                _ => None,
+            },
+            crate::ir::DiTy::Typedef { to, .. } | crate::ir::DiTy::Derived { to, .. } => {
+                Self::di_signed(to)
+            }
+            crate::ir::DiTy::Ptr(_) => None,
+            _ => None,
+        }
     }
 
     fn coerce_ir_int(&mut self, e: Box<ast::Expr>, ty: &ValTy) -> Box<ast::Expr> {
