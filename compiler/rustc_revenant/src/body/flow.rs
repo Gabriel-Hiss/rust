@@ -955,6 +955,20 @@ impl<'a> FlowCx<'a> {
     // -- bindings --------------------------------------------------------------
 
     fn let_mut(&mut self, name: &str, ty: ast::Ty, init: Box<ast::Expr>) -> ast::Stmt {
+        // When the init is null_mut() but the declared type is an integer,
+        // the value is really a pointer. Use *mut u8 to match the init.
+        let ty = if matches!(&ty.kind, ast::TyKind::Path(_, path) if path.segments.last().is_some_and(|s| matches!(s.ident.as_str(), "u64" | "i64" | "u32" | "i32" | "u16" | "i16" | "u8" | "i8" | "usize" | "isize")))
+            && matches!(&init.kind, ast::ExprKind::Call(_, _))
+        {
+            let inner = self.expr.named_ty("u8");
+            ast::Ty {
+                id: DUMMY_NODE_ID,
+                kind: ast::TyKind::Ptr(Box::new(inner), ast::Mutability::Mut),
+                span: DUMMY_SP,
+            }
+        } else {
+            ty
+        };
         dummy_stmt(ast::StmtKind::Let(Box::new(ast::Local {
             id: DUMMY_NODE_ID,
             super_: None,
