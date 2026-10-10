@@ -911,7 +911,7 @@ impl<'a> FlowCx<'a> {
                     }
                 }
             }
-            // Alloca slot: DI type on the local.
+            // Alloca slot: Di type on the local.
             for l in &self.func.locals {
                 if l.name == cur {
                     if let Some(s) = crate::body::expr::ExprCx::di_signed(&l.di_ty) {
@@ -928,7 +928,10 @@ impl<'a> FlowCx<'a> {
                 }
             }
         }
-        None
+        // Default to signed when unknown: the emitter's unsigned default
+        // caused `expected i64, found u64` E0308 errors when values are
+        // later cast to signed types.
+        Some(true)
     }
 
     /// Resolve an SSA operand name to its emitted ident: params (positional
