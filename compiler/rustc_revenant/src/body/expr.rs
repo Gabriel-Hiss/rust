@@ -1324,7 +1324,7 @@ impl<'a> ExprCx<'a> {
         }
     }
 
-    fn named_ty(&mut self, name: &str) -> ast::Ty {
+    pub(crate) fn named_ty(&mut self, name: &str) -> ast::Ty {
         ast::Ty {
             id: DUMMY_NODE_ID,
             kind: ast::TyKind::Path(None, ast::Path::from_ident(self.ident(name))),
