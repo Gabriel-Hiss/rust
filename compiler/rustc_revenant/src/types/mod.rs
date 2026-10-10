@@ -324,6 +324,12 @@ impl TypeBuilder for Types {
 }
 
 fn api_import(name: &str) -> Option<(String, String)> {
+    // The lift hex-escapes every special byte (`_2d` = `-`, `_21` = `!`), so
+    // `api-ms-win-crt-runtime-l1-1-0!crt_atexit` arrives as
+    // `api_2dms_2dwin_2dcrt_2druntime_2dl1_2d1_2d0_21_crt_atexit`.
+    if let Some(import) = hex_escaped_import(name) {
+        return Some(import);
+    }
     let rest = name.strip_prefix("api_")?;
     let (dll, symbol) = if let Some(pair) = rest.split_once("__") {
         pair
@@ -364,6 +370,62 @@ fn api_import(name: &str) -> Option<(String, String)> {
         return None;
     }
     Some((format!("api-{}", dll.replace('_', "-")), symbol.to_string()))
+}
+
+/// Decode a hex-escaped import name back to `(library, symbol)`.
+///
+/// The lift escapes every non-alphanumeric byte as `_HH` lowercase hex and
+/// keeps `_` and `.` literal, so a `_` only starts an escape when the next
+/// two bytes are hex digits decoding to an ASCII special byte (`crt_atexit`
+/// stays `crt_atexit`). Returns `None` when the name is not hex-escaped or
+/// carries no dll/symbol separator, leaving the legacy `__` split to handle
+/// older drivers.
+fn hex_escaped_import(name: &str) -> Option<(String, String)> {
+    let rest = name.strip_prefix("api")?;
+    if escape_byte(rest.as_bytes(), 0).is_none() {
+        return None;
+    }
+    let decoded = decode_escapes(rest);
+    let (dll, symbol) = decoded.split_once('!')?;
+    let dll = dll.strip_prefix('-').unwrap_or(dll);
+    if dll.is_empty() || symbol.is_empty() {
+        return None;
+    }
+    Some((format!("api-{}", dll), symbol.to_string()))
+}
+
+/// Byte of the hex escape starting at `i`, when one is there.
+fn escape_byte(bytes: &[u8], i: usize) -> Option<u8> {
+    let hi = escape_digit(*bytes.get(i + 1)?)?;
+    let lo = escape_digit(*bytes.get(i + 2)?)?;
+    let byte = hi << 4 | lo;
+    (byte.is_ascii() && !byte.is_ascii_alphanumeric()).then_some(byte)
+}
+
+fn escape_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn decode_escapes(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'_' {
+            if let Some(byte) = escape_byte(bytes, i) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 fn function_global(name: &str) -> Option<String> {
     let symbol = name.strip_prefix("f_")?;
