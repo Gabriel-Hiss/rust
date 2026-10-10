@@ -1551,6 +1551,7 @@ fn keep_ssa_name(name: &str, n_params: usize) -> bool {
 
 fn is_inlineable(v: &super::values::Value) -> bool {
     matches!(
+        v.opcode.as_str(),
         "add" | "sub" | "mul" | "shl" | "lshr" | "ashr" | "and" | "or" | "xor" | "udiv"
             | "sdiv" | "urem" | "srem" | "fadd" | "fsub" | "fmul" | "fdiv" | "frem" | "fneg"
             | "trunc" | "zext" | "sext" | "fptrunc" | "fpext" | "fptoui" | "fptosi" | "uitofp"
