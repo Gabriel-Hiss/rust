@@ -1731,7 +1731,7 @@ fn body_needs_label(stmts: &[ast::Stmt]) -> bool {
                     b.stmts.iter().for_each(|s| self.stmt(s));
                 }
                 ast::ExprKind::Loop(b, _, _) => {
-                    self.expr(b);
+                    b.stmts.iter().for_each(|s| self.stmt(s));
                 }
                 _ => {}
             }
