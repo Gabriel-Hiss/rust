@@ -431,6 +431,12 @@ impl<'a> ExprCx<'a> {
                 if !ty.raw.is_empty() && !matches!(typed, Operand::Other(_)) {
                     return self.operand(&typed, &ty);
                 }
+                // Constant vector literals (`<N x T> c"..."`) parse as Other
+                // with no resolvable ident. Emit a zero of the wanted type
+                // instead of an invalid sanitized path name.
+                if s.starts_with('<') {
+                    return self.zero_expr(want_ty);
+                }
                 self.path(&sanitize_owned(s))
             }
         }
