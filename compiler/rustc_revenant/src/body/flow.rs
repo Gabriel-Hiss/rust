@@ -116,7 +116,7 @@ impl<'a> FlowCx<'a> {
             } else {
                 self.expr.types.ty(&local.ty, &local.di_ty)
             };
-            let zero = if dynamic_alloca {
+            let zero = if dynamic_alloca || matches!(local.ty, crate::ir::Ty::Array(..)) {
                 self.zero_for_local(&crate::ir::Ty::Ptr(0))
             } else {
                 self.zero_for_local(&local.ty)
