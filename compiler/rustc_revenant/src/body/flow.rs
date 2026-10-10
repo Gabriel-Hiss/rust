@@ -1440,6 +1440,16 @@ fn count_ssa_uses(func: &Func, values: &Values) -> FxHashSet<String> {
                 *counts.entry(tok).or_default() += 1;
             }
         }
+        // Terminators (ret/br/switch/invoke) also reference SSA values;
+        // scan their text too so values used only by a terminator are
+        // counted and get a `let` binding at the right scope.
+        if let Some(last) = block.insns.last() {
+            if is_term_op(&last.opcode) {
+                for tok in ssa_refs_in(&last.text, func.params.len()) {
+                    *counts.entry(tok).or_default() += 1;
+                }
+            }
+        }
     }
     // Definitions count as one use already; multi-use means 3+ mentions
     // (def + 2 uses) or any use of an impure value. Values used in a
@@ -1457,6 +1467,17 @@ fn count_ssa_uses(func: &Func, values: &Values) -> FxHashSet<String> {
             for tok in ssa_refs_in(&insn.text, func.params.len()) {
                 if def_block.get(&tok).is_some_and(|d| *d != bi) {
                     cross_block.insert(tok);
+                }
+            }
+        }
+        // Terminator text also counts for cross-block detection: a value
+        // defined here but used in a terminator of another block must bind.
+        if let Some(last) = block.insns.last() {
+            if is_term_op(&last.opcode) {
+                for tok in ssa_refs_in(&last.text, func.params.len()) {
+                    if def_block.get(&tok).is_some_and(|d| *d != bi) {
+                        cross_block.insert(tok);
+                    }
                 }
             }
         }
