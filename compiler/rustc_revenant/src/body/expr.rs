@@ -1441,10 +1441,7 @@ impl<'a> ExprCx<'a> {
                     Some((crate::ir::Ty::Int(bits), di))
                         if Some(bits) != v.op_ty.int_bits =>
                     {
-                        let signed = ExprCx::di_signed(&di).unwrap_or(true);
-                        let mut ty = super::values::ValTy::default();
-                        ty.int_bits = Some(bits);
-                        let target = self.scalar_ty_signed(&ty, Some(signed));
+                        let target = self.types.ty(&crate::ir::Ty::Int(bits), &di);
                         dummy_expr_kind(ast::ExprKind::Cast(val, Box::new(target)))
                     }
                     Some((ty @ crate::ir::Ty::Ptr(_), di)) if !v.op_ty.is_ptr => {
