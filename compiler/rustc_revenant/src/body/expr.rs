@@ -1264,12 +1264,12 @@ impl<'a> ExprCx<'a> {
         }
         let name = match ty.int_bits.map(snap_bits) {
             Some(1) => "bool",
-            Some(8) => if signed.unwrap_or(false) { "i8" } else { "u8" },
-            Some(16) => if signed.unwrap_or(false) { "i16" } else { "u16" },
-            Some(32) => if signed.unwrap_or(false) { "i32" } else { "u32" },
-            Some(64) => if signed.unwrap_or(false) { "i64" } else { "u64" },
-            Some(128) => if signed.unwrap_or(false) { "i128" } else { "u128" },
-            _ => if signed.unwrap_or(false) { "i64" } else { "u64" },
+            Some(8) => if signed.unwrap_or(true) { "i8" } else { "u8" },
+            Some(16) => if signed.unwrap_or(true) { "i16" } else { "u16" },
+            Some(32) => if signed.unwrap_or(true) { "i32" } else { "u32" },
+            Some(64) => if signed.unwrap_or(true) { "i64" } else { "u64" },
+            Some(128) => if signed.unwrap_or(true) { "i128" } else { "u128" },
+            _ => if signed.unwrap_or(true) { "i64" } else { "u64" },
         };
         self.named_ty(name)
     }
