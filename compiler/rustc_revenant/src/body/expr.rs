@@ -775,11 +775,11 @@ impl<'a> ExprCx<'a> {
                 let mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
                 let masked = 0u128.wrapping_sub(mag) & mask;
                 let suffix = match bits {
-                    8 => sym::u8,
-                    16 => sym::u16,
-                    32 => sym::u32,
-                    64 => sym::u64,
-                    _ => sym::u128,
+                    8 => sym::i8,
+                    16 => sym::i16,
+                    32 => sym::i32,
+                    64 => sym::i64,
+                    _ => sym::i128,
                 };
                 return self.int_lit_suffixed(masked, suffix);
             }
