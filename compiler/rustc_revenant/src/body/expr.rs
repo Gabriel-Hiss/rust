@@ -35,6 +35,10 @@ pub(crate) struct Names {
     /// only loads otherwise; set by the flow pass before lowering).
     pub(crate) aliases: FxHashMap<String, String>,
     taken: FxHashSet<String>,
+    /// base -> the suffix to try first: `taken` only grows, so the smallest
+    /// free `<base>_<i>` never moves back, and probing from 1 each time made
+    /// minting k temporaries cost k².
+    next_suffix: FxHashMap<String, u32>,
 }
 
 impl Names {
@@ -45,6 +49,7 @@ impl Names {
             locals: FxHashMap::default(),
             aliases: FxHashMap::default(),
             taken: FxHashSet::default(),
+            next_suffix: FxHashMap::default(),
         };
         for (i, p) in func.params.iter().enumerate() {
             // Canonical `argN`, matching the signature the lowering core
@@ -114,11 +119,13 @@ impl Names {
             self.taken.insert(base.clone());
             return base;
         }
-        let mut i = 1u32;
+        let next = self.next_suffix.entry(base.clone()).or_insert(1);
+        let mut i = *next;
         loop {
             let cand = format!("{base}_{i}");
             if !self.taken.contains(&cand) {
                 self.taken.insert(cand.clone());
+                *next = i + 1;
                 return cand;
             }
             i += 1;
@@ -212,6 +219,17 @@ pub(crate) fn sanitize_owned(s: &str) -> String {
 }
 
 
+/// An alloca whose bytes the code addresses piece by piece: an array (the
+/// frame, a buffer), a vector slot or an integer wider than 128 bits. Its
+/// local is a pointer to byte storage, never a value.
+pub(crate) fn is_storage_local(ty: &crate::ir::Ty) -> bool {
+    match ty {
+        crate::ir::Ty::Array(..) | crate::ir::Ty::Vector(..) => true,
+        crate::ir::Ty::Int(bits) => *bits > 128,
+        _ => false,
+    }
+}
+
 fn is_keyword(s: &str) -> bool {
     matches!(
         s,
@@ -241,6 +259,10 @@ pub(crate) struct ExprCx<'a> {
     /// SSA names the flow pass binds with `let` (multi-use or impure).
     /// Filled by the flow pass before lowering.
     pub(crate) bound: FxHashSet<String>,
+    /// The body is one dispatch loop: every bound name has a function-scope
+    /// binding the defining block assigns, and dominance runs that block
+    /// before any use, whatever the emission order.
+    pub(crate) dispatch: bool,
     cache: FxHashMap<String, ast::ExprKind>,
     active: FxHashSet<String>,
     /// IR storage types for alloca-backed names, used to coerce stores to the
@@ -275,6 +297,7 @@ impl<'a> ExprCx<'a> {
             enum_ret: enum_ret_of(func),
             defined: FxHashSet::default(),
             bound: FxHashSet::default(),
+            dispatch: false,
             cache: FxHashMap::default(),
             active: FxHashSet::default(),
             local_tys: func
@@ -294,12 +317,14 @@ impl<'a> ExprCx<'a> {
                 locals: FxHashMap::default(),
                 aliases: FxHashMap::default(),
                 taken: FxHashSet::default(),
+                next_suffix: FxHashMap::default(),
             },
             types,
             externs: FxHashSet::default(),
             enum_ret: None,
             defined: FxHashSet::default(),
             bound: FxHashSet::default(),
+            dispatch: false,
             cache: FxHashMap::default(),
             active: FxHashSet::default(),
             local_tys: FxHashMap::default(),
@@ -350,7 +375,9 @@ impl<'a> ExprCx<'a> {
             digits.parse::<u128>().unwrap_or(0)
         };
         if neg {
-            let lit = self.int_lit_suffixed(val, sym::i8);
+            // i128 holds every IR integer's negation; the `as` cast that
+            // follows truncates to the target width, two's complement.
+            let lit = self.int_lit_suffixed(val, sym::i128);
             let neg = dummy_expr_kind(ast::ExprKind::Unary(ast::UnOp::Neg, lit));
             return dummy_expr_kind(ast::ExprKind::Paren(neg));
         }
@@ -369,10 +396,50 @@ impl<'a> ExprCx<'a> {
         )))
     }
 
-    fn float_lit(&self, text: &str) -> Box<ast::Expr> {
+    /// A float literal from LLVM text. Hex constants (`0x3FF0000000000000`)
+    /// are the bits of a double; non-finite values become
+    /// `f64::from_bits(..)`.
+    fn float_lit(&mut self, text: &str) -> Box<ast::Expr> {
+        let (negative, body) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text.strip_prefix('+').unwrap_or(text)),
+        };
+        let hex = body.strip_prefix("0x").or_else(|| body.strip_prefix("f0x"));
+        // LLVM's named NaNs: `qnan` is the default quiet NaN, `nan(0xP)` a
+        // quiet NaN with payload P, `snan(0xP)` a signaling one.
+        let payload = |s: &str| {
+            s.strip_suffix(')')
+                .and_then(|p| u64::from_str_radix(p.trim_start_matches("0x"), 16).ok())
+        };
+        let value = if let Some(hex) = hex {
+            u64::from_str_radix(hex, 16).ok().map(f64::from_bits)
+        } else if body == "qnan" {
+            Some(f64::from_bits(0x7FF8_0000_0000_0000))
+        } else if let Some(p) = body.strip_prefix("nan(").and_then(payload) {
+            Some(f64::from_bits(0x7FF8_0000_0000_0000 | p))
+        } else if let Some(p) = body.strip_prefix("snan(").and_then(payload) {
+            Some(f64::from_bits(0x7FF0_0000_0000_0000 | p))
+        } else {
+            body.parse::<f64>().ok()
+        };
+        let Some(mut value) = value else {
+            return dummy_expr_kind(ast::ExprKind::Lit(token::Lit::new(
+                token::LitKind::Float,
+                Symbol::intern(&format!("{:?}", 0.0f64)),
+                None,
+            )));
+        };
+        if negative {
+            value = -value;
+        }
+        if !value.is_finite() || value.is_sign_negative() {
+            let bits = self.int_lit_suffixed(value.to_bits() as u128, sym::u64);
+            let from_bits = self.path_expr(&["f64", "from_bits"]);
+            return dummy_expr_kind(ast::ExprKind::Call(from_bits, [bits].into_iter().collect()));
+        }
         dummy_expr_kind(ast::ExprKind::Lit(token::Lit::new(
             token::LitKind::Float,
-            Symbol::intern(text),
+            Symbol::intern(&format!("{value:?}")),
             None,
         )))
     }
@@ -389,6 +456,29 @@ impl<'a> ExprCx<'a> {
     pub(crate) fn operand(&mut self, op: &Operand, want_ty: &ValTy) -> Box<ast::Expr> {
         match op {
             Operand::Ssa(name) => {
+                // An alloca read as a pointer value is the local's address:
+                // its loads and stores go through the slot directly, so any
+                // other pointer use means `&raw mut slot`. The frame and the
+                // other storage allocas are already pointers to their bytes.
+                let array = self
+                    .local_tys
+                    .get(name.as_str())
+                    .is_some_and(|(ty, _)| is_storage_local(ty));
+                if want_ty.is_ptr
+                    && name != "v_frame"
+                    && !array
+                    && self.names.locals.contains_key(name)
+                {
+                    let name = name.clone();
+                    let slot = self.ssa_ref(&name);
+                    let address = dummy_expr_kind(ast::ExprKind::AddrOf(
+                        ast::BorrowKind::Raw,
+                        ast::Mutability::Mut,
+                        slot,
+                    ));
+                    let ty = self.scalar_ty(want_ty);
+                    return dummy_expr_kind(ast::ExprKind::Cast(address, Box::new(ty)));
+                }
                 let value = self.ssa_ref(name);
                 if want_ty.is_ptr || want_ty.is_float || want_ty.int_bits.is_some() {
                     let ty = self.scalar_ty(want_ty);
@@ -412,7 +502,15 @@ impl<'a> ExprCx<'a> {
             Operand::Float(text) => self.float_lit(text),
             Operand::Bool(b) => self.bool_lit(*b),
             Operand::Null => self.null_expr(want_ty),
-            Operand::Global(g) => self.global_ref(g),
+            Operand::Global(g) => {
+                let address = self.global_ref(g);
+                if want_ty.is_ptr {
+                    let ty = self.scalar_ty(want_ty);
+                    dummy_expr_kind(ast::ExprKind::Cast(address, Box::new(ty)))
+                } else {
+                    address
+                }
+            }
             Operand::Label(l) => self.path(&sanitize_owned(l)),
             // `Other` covers textual leftovers: resolve through the SSA
             // table first so names like `tmp` (from `%tmp`) bind. Constant
@@ -436,6 +534,11 @@ impl<'a> ExprCx<'a> {
                 // instead of an invalid sanitized path name.
                 if s.starts_with('<') {
                     return self.zero_expr(want_ty);
+                }
+                // Hex constants whose type the parser did not see: a float
+                // when the use wants one, else the integer bits.
+                if s.trim_start_matches('-').starts_with("0x") {
+                    return if want_ty.is_float { self.float_lit(s) } else { self.int_lit(s) };
                 }
                 self.path(&sanitize_owned(s))
             }
@@ -471,6 +574,7 @@ impl<'a> ExprCx<'a> {
             ty: ValTy::default(),
             op_ty: ValTy::default(),
             operands: Vec::new(),
+            arg_tys: Vec::new(),
             flags: Vec::new(),
             callee: None,
             callee_indirect: false,
@@ -544,7 +648,15 @@ impl<'a> ExprCx<'a> {
         }
         if let Some(v) = self.values.lookup(name).cloned() {
             if is_pure_value(&v) {
-                // Pure values are always safe to inline at the use site:
+                // In a dispatch loop a bound value is read through its
+                // binding even before its block is printed: inlining it
+                // there also inlines its own unprinted operands, unfolding
+                // a DAG into a tree (exponential on backupD's byte shuffles).
+                if self.dispatch && self.bound.contains(name) {
+                    let ident = self.names.ssa(name).to_string();
+                    return self.path(&ident);
+                }
+                // Elsewhere pure values are safe to inline at the use site:
                 // when the value is bound later this duplicates the
                 // expression, which beats a use-before-def reference.
                 if self.active.contains(name) {
@@ -557,9 +669,14 @@ impl<'a> ExprCx<'a> {
                 self.active.insert(name.to_string());
                 let e = self.value_expr(&v);
                 self.active.remove(name);
-                let kind = e.kind.clone();
-                self.cache.insert(name.to_string(), kind.clone());
-                return dummy_expr_kind(kind);
+                // Only a value used more than once is read again. Copying
+                // each level of a single-use chain into the cache copied the
+                // whole subtree per level: quadratic, and 25 GB on backupD's
+                // 28k-instruction `or`/`shl` chains.
+                if self.bound.contains(name) {
+                    self.cache.insert(name.to_string(), e.kind.clone());
+                }
+                return e;
             }
             let ident = self.names.ssa(name).to_string();
             return self.path(&ident);
@@ -577,10 +694,42 @@ impl<'a> ExprCx<'a> {
         if want_ty.is_bool {
             return self.bool_lit(false);
         }
+        // `undef`/`zeroinitializer` of a float (`truncf(float undef)`).
+        if want_ty.is_float {
+            return self.float_lit("0.0");
+        }
         self.int_lit("0")
     }
 
     fn global_ref(&mut self, g: &str) -> Box<ast::Expr> {
+        // The linker's `__ImageBase`: the recompiled module's own base
+        // (runtime RVAs such as panic_unwind's ThrowInfo resolve against it).
+        if g.trim_matches('"') == "__ImageBase" {
+            return dummy_expr_kind(ast::ExprKind::Call(
+                self.path("rv_module_base"),
+                ThinVec::new(),
+            ));
+        }
+        // Image data lives in the blob, and a function's address is the
+        // function item cast to an integer.
+        match crate::image::address_of(g.trim_matches('"')) {
+            Some(crate::image::Address::Blob(blob, off)) => {
+                let call = dummy_expr_kind(ast::ExprKind::Call(
+                    self.path(&format!("{blob}_addr")),
+                    ThinVec::new(),
+                ));
+                if off == 0 {
+                    return call;
+                }
+                let offset = self.int_lit_suffixed(off as u64 as u128, sym::usize);
+                return self.method_call(call, "wrapping_add", vec![offset]);
+            }
+            Some(crate::image::Address::Function(f)) => {
+                let function = self.path(&f);
+                return self.cast_usize(function);
+            }
+            None => {}
+        }
         // Recovered data and function placeholders encode their VA in the
         // symbol. Use that address directly instead of inventing a Rust item.
         let va = g.strip_prefix("g_").or_else(|| g.strip_prefix("f_sub_"));
@@ -615,7 +764,7 @@ impl<'a> ExprCx<'a> {
     }
 
     /// Public float literal.
-    pub(crate) fn float_lit_pub(&self, text: &str) -> Box<ast::Expr> {
+    pub(crate) fn float_lit_pub(&mut self, text: &str) -> Box<ast::Expr> {
         self.float_lit(text)
     }
 
@@ -640,6 +789,8 @@ impl<'a> ExprCx<'a> {
             "phi" => self.phi_expr(v),
             "getelementptr" => self.gep_expr(v),
             "load" => self.load_expr(v),
+            "atomicrmw" => self.atomicrmw_expr(v),
+            "cmpxchg" => self.cmpxchg_expr(v),
             "call" => self.call_expr(v),
             "insertvalue" | "insertelement" => self.insert_expr(v),
             "extractvalue" | "extractelement" => self.extract_expr(v),
@@ -707,22 +858,57 @@ impl<'a> ExprCx<'a> {
             "xor" => ast::BinOpKind::BitXor,
             _ => ast::BinOpKind::Add,
         };
-        // `x + -k` prints as `x - k`.
-        if op == "add" {
-            if let Operand::Int(text) = &b {
-                if text.starts_with('-') {
-                    let neg = Operand::Int(text[1..].to_string());
-                    let l = self.operand(&a, &v.op_ty);
-                    let r = self.operand(&neg, &v.op_ty);
-                    return self.binary(ast::BinOpKind::Sub, l, r);
-                }
-            }
-        }
         let operand_ty = if v.op_ty.raw.starts_with('<') {
             ValTy::parse("i128")
         } else {
             v.op_ty.clone()
         };
+        // `x + -k` prints as `x - k`.
+        if op == "add" {
+            if let Operand::Int(text) = &b {
+                if text.starts_with('-') && operand_ty.int_bits.is_some() {
+                    let neg = Operand::Int(text[1..].to_string());
+                    let l = self.operand(&a, &operand_ty);
+                    let r = self.operand(&neg, &operand_ty);
+                    return self.method_call(l, "wrapping_sub", vec![r]);
+                }
+            }
+        }
+        // Integer division, remainder and shifts take the signedness the
+        // opcode names, and wrap like the machine instead of panicking.
+        if operand_ty.int_bits.is_some() && !operand_ty.is_bool {
+            let unsigned = matches!(op, "udiv" | "urem" | "lshr");
+            let method = match op {
+                "udiv" | "sdiv" => Some("wrapping_div"),
+                "urem" | "srem" => Some("wrapping_rem"),
+                "lshr" | "ashr" => Some("wrapping_shr"),
+                "shl" => Some("wrapping_shl"),
+                _ => None,
+            };
+            if let Some(method) = method {
+                let signed_ty = self.scalar_ty(&operand_ty);
+                let l = self.operand(&a, &operand_ty);
+                let r = self.operand(&b, &operand_ty);
+                let (l, r) = if unsigned {
+                    let uty = self.unsigned_ty(&operand_ty);
+                    (
+                        dummy_expr_kind(ast::ExprKind::Cast(l, Box::new(uty.clone()))),
+                        dummy_expr_kind(ast::ExprKind::Cast(r, Box::new(uty))),
+                    )
+                } else {
+                    (l, r)
+                };
+                let r = if method.ends_with("shl") || method.ends_with("shr") {
+                    let u32_ty = self.named_ty("u32");
+                    dummy_expr_kind(ast::ExprKind::Cast(r, Box::new(u32_ty)))
+                } else {
+                    r
+                };
+                let l = dummy_expr_kind(ast::ExprKind::Paren(l));
+                let result = self.method_call(l, method, vec![r]);
+                return dummy_expr_kind(ast::ExprKind::Cast(result, Box::new(signed_ty)));
+            }
+        }
         let l = self.operand(&a, &operand_ty);
         let r = self.operand(&b, &operand_ty);
         let l = self.coerce_ir_value(l, &operand_ty);
@@ -730,6 +916,12 @@ impl<'a> ExprCx<'a> {
         let l = self.mask_neg_lit(l, &a, &operand_ty);
         let r = self.mask_neg_lit(r, &b, &operand_ty);
         self.binary(kind, l, r)
+    }
+
+    /// The unsigned integer type of an IR integer's width (`u8`..`u128`).
+    fn unsigned_ty(&mut self, ty: &ValTy) -> ast::Ty {
+        let bits = snap_bits(ty.int_bits.unwrap_or(64)).max(8);
+        self.named_ty(&format!("u{bits}"))
     }
 
     fn binary(
@@ -788,7 +980,7 @@ impl<'a> ExprCx<'a> {
     }
 
     fn cmp_expr(&mut self, v: &Value) -> Box<ast::Expr> {
-        let pred = v.flags.first().cloned().unwrap_or_default();
+        let pred = cmp_predicate(v).unwrap_or_default();
         // `true`/`false` predicates (from `icmp` constant folding) first.
         if pred == "true" {
             return self.bool_lit(true);
@@ -809,10 +1001,85 @@ impl<'a> ExprCx<'a> {
         if ops.len() < 2 {
             return self.bool_lit(false);
         }
+        // Float predicates beyond the ordered relations Rust's operators
+        // already are: NaN tests and the unordered-or-relation forms.
+        if v.opcode == "fcmp" {
+            let read = |cx: &mut Self, k: usize| {
+                let e = cx.operand(&ops[k], &v.op_ty);
+                let ty = cx.scalar_ty(&v.op_ty);
+                dummy_expr_kind(ast::ExprKind::Paren(dummy_expr_kind(ast::ExprKind::Cast(
+                    e,
+                    Box::new(ty),
+                ))))
+            };
+            let nan = |cx: &mut Self, k: usize| {
+                let e = read(cx, k);
+                cx.method_call(e, "is_nan", vec![])
+            };
+            let rel = |cx: &mut Self, kind: ast::BinOpKind| {
+                let l = read(cx, 0);
+                let r = read(cx, 1);
+                dummy_expr_kind(ast::ExprKind::Paren(cx.binary(kind, l, r)))
+            };
+            let not = |e: Box<ast::Expr>| dummy_expr_kind(ast::ExprKind::Unary(ast::UnOp::Not, e));
+            match pred.as_str() {
+                "uno" => {
+                    let (a, b) = (nan(self, 0), nan(self, 1));
+                    return self.binary(ast::BinOpKind::BitOr, a, b);
+                }
+                "ord" => {
+                    let (a, b) = (nan(self, 0), nan(self, 1));
+                    let either = dummy_expr_kind(ast::ExprKind::Paren(
+                        self.binary(ast::BinOpKind::BitOr, a, b),
+                    ));
+                    return not(either);
+                }
+                "one" => {
+                    let (lt, gt) = (rel(self, ast::BinOpKind::Lt), rel(self, ast::BinOpKind::Gt));
+                    return self.binary(ast::BinOpKind::BitOr, lt, gt);
+                }
+                "ueq" => {
+                    let (lt, gt) = (rel(self, ast::BinOpKind::Lt), rel(self, ast::BinOpKind::Gt));
+                    let either = dummy_expr_kind(ast::ExprKind::Paren(
+                        self.binary(ast::BinOpKind::BitOr, lt, gt),
+                    ));
+                    return not(either);
+                }
+                "ult" => return not(rel(self, ast::BinOpKind::Ge)),
+                "ule" => return not(rel(self, ast::BinOpKind::Gt)),
+                "ugt" => return not(rel(self, ast::BinOpKind::Le)),
+                "uge" => return not(rel(self, ast::BinOpKind::Lt)),
+                _ => {}
+            }
+        }
         let l = self.operand(&ops[0], &v.op_ty);
         let r = self.operand(&ops[1], &v.op_ty);
         let l = self.mask_neg_lit(l, &ops[0], &v.op_ty);
         let r = self.mask_neg_lit(r, &ops[1], &v.op_ty);
+        // `ult`..`uge` order the operands as unsigned numbers; `slt`..`sge`
+        // on pointers order their addresses as signed ones (`len >= 0` on a
+        // pointer-typed value), which Rust's pointer comparison never does.
+        let (l, r) = if matches!(pred.as_str(), "ult" | "ule" | "ugt" | "uge")
+            && v.op_ty.int_bits.is_some_and(|b| b > 1)
+        {
+            let uty = self.unsigned_ty(&v.op_ty);
+            (
+                dummy_expr_kind(ast::ExprKind::Cast(l, Box::new(uty.clone()))),
+                dummy_expr_kind(ast::ExprKind::Cast(r, Box::new(uty))),
+            )
+        } else if matches!(pred.as_str(), "slt" | "sle" | "sgt" | "sge") && v.op_ty.is_ptr {
+            // `null_mut()` has no pointee for `as i64` to go through.
+            let as_i64 = |cx: &mut Self, e: Box<ast::Expr>, op: &Operand| {
+                if matches!(op, Operand::Null) {
+                    return cx.int_lit_suffixed(0, sym::i64);
+                }
+                let ity = cx.named_ty("i64");
+                dummy_expr_kind(ast::ExprKind::Cast(e, Box::new(ity)))
+            };
+            (as_i64(self, l, &ops[0]), as_i64(self, r, &ops[1]))
+        } else {
+            (l, r)
+        };
         // Rust parses `a << b | c < k` as a generic-arg error: parenthesize
         // bitwise/shift operands so comparisons keep their meaning.
         let l = self.paren_binary(l);
@@ -824,14 +1091,48 @@ impl<'a> ExprCx<'a> {
         if ops.is_empty() {
             return self.zero_expr(&v.ty);
         }
-        // Rust does not permit integer `as bool` casts. LLVM i1 is a
-        // predicate, so truncating an integer to i1 becomes a nonzero test.
+        // Rust does not permit integer `as bool` casts. Truncating to i1
+        // keeps the low bit.
         if v.ty.is_bool && !v.op_ty.is_bool {
             let inner = self.operand(&ops[0].clone(), &v.op_ty);
-            return self.binary(ast::BinOpKind::Ne, inner, self.int_lit("0"));
+            let inner = dummy_expr_kind(ast::ExprKind::Paren(inner));
+            let low = self.binary(ast::BinOpKind::BitAnd, inner, self.int_lit("1"));
+            let low = dummy_expr_kind(ast::ExprKind::Paren(low));
+            return self.binary(ast::BinOpKind::Ne, low, self.int_lit("0"));
         }
         let inner = self.operand(&ops[0].clone(), &v.op_ty);
         let ty = self.scalar_ty(&v.ty);
+        // `zext`, `uitofp` read the source as unsigned and `fptoui` makes an
+        // unsigned value; signed integer types alone would sign-extend.
+        let inner = match v.opcode.as_str() {
+            "zext" | "uitofp" if v.op_ty.int_bits.is_some_and(|b| b > 1) => {
+                let uty = self.unsigned_ty(&v.op_ty);
+                dummy_expr_kind(ast::ExprKind::Cast(inner, Box::new(uty)))
+            }
+            "fptoui" if v.ty.int_bits.is_some_and(|b| b > 1) => {
+                let uty = self.unsigned_ty(&v.ty);
+                dummy_expr_kind(ast::ExprKind::Cast(inner, Box::new(uty)))
+            }
+            "sext" if v.op_ty.is_bool => {
+                // i1 true sign-extends to all ones.
+                let wide = dummy_expr_kind(ast::ExprKind::Cast(inner, Box::new(ty.clone())));
+                let wide = dummy_expr_kind(ast::ExprKind::Paren(wide));
+                return self.method_call(wide, "wrapping_neg", vec![]);
+            }
+            // No `bool as f64`: through an integer, and `sitofp` reads true
+            // as -1.
+            "uitofp" if v.op_ty.is_bool => {
+                let u8_ty = self.named_ty("u8");
+                dummy_expr_kind(ast::ExprKind::Cast(inner, Box::new(u8_ty)))
+            }
+            "sitofp" if v.op_ty.is_bool => {
+                let i8_ty = self.named_ty("i8");
+                let small = dummy_expr_kind(ast::ExprKind::Cast(inner, Box::new(i8_ty)));
+                let small = dummy_expr_kind(ast::ExprKind::Paren(small));
+                self.method_call(small, "wrapping_neg", vec![])
+            }
+            _ => inner,
+        };
         dummy_expr_kind(ast::ExprKind::Cast(inner, Box::new(ty)))
     }
 
@@ -866,33 +1167,59 @@ impl<'a> ExprCx<'a> {
             return self.zero_expr(&v.ty);
         }
         // GEPs off a frame-pointer load read the `frame` local directly:
-        // the base `%N = load %v_frame` has no Rust binding of its own.
-        if let Operand::Ssa(base) = &ops[0] {
-            if self.is_frame_load(base) {
-                // The `%N = load %v_frame` copy is elided by the flow pass;
-                // resolve through ssa_ref so the base prints as the `frame`
-                // local ident, never `v_frame`.
-                let mut out = self.ssa_ref("v_frame");
-                let mut idx = 1;
-                if ops.len() > 2 && is_zero_operand(&ops[1]) {
-                    idx = 2;
-                }
-                for op in ops.iter().skip(idx) {
-                    let off = self.operand(&op.clone(), &ValTy::parse("i64"));
-                    let off = self.cast_usize(off);
-                    out = self.method_call(out, "wrapping_add", vec![off]);
-                }
-                return out;
+        // the base `%N = load %v_frame` has no Rust binding of its own. The
+        // `%N = load %v_frame` copy is elided by the flow pass; resolve
+        // through ssa_ref so the base prints as the `frame` local ident.
+        let mut base = match &ops[0] {
+            Operand::Ssa(base) if self.is_frame_load(base) => self.ssa_ref("v_frame"),
+            _ => self.operand(&ops[0].clone(), &ValTy::parse("ptr")),
+        };
+        // Each index steps over its type's layout: the first over the source
+        // element type, the next ones into arrays (element size) or structs
+        // (constant field offset).
+        let mut cur: Option<String> = v
+            .flags
+            .iter()
+            .find_map(|f| f.strip_prefix("eltty:"))
+            .map(|t| t.trim().to_string());
+        for (k, op) in ops.iter().skip(1).enumerate() {
+            let (scale, next) = match cur.as_deref() {
+                None => (1, None),
+                Some(t) if k == 0 => (ir_text_layout(t).map_or(1, |l| l.0), Some(t.to_string())),
+                Some(t) => match ir_text_aggregate(t) {
+                    Some(Aggregate::Sequence(elt)) => {
+                        (ir_text_layout(&elt).map_or(1, |l| l.0), Some(elt))
+                    }
+                    Some(Aggregate::Struct(fields, packed)) => {
+                        let index = match op {
+                            Operand::Int(text) => text.parse::<usize>().ok(),
+                            _ => None,
+                        };
+                        let Some(index) = index.filter(|i| *i < fields.len()) else {
+                            cur = None;
+                            continue;
+                        };
+                        let offset = struct_field_offset(&fields, packed, index);
+                        if offset != 0 {
+                            let off = self.int_lit_suffixed(offset as u128, sym::usize);
+                            base = self.method_call(base, "wrapping_add", vec![off]);
+                        }
+                        cur = Some(fields[index].clone());
+                        continue;
+                    }
+                    None => (1, None),
+                },
+            };
+            cur = next;
+            if is_zero_operand(op) {
+                continue;
             }
-        }
-        let mut base = self.operand(&ops[0].clone(), &ValTy::parse("ptr"));
-        let mut idx = 1;
-        if ops.len() > 2 && is_zero_operand(&ops[1]) {
-            idx = 2;
-        }
-        for op in ops.iter().skip(idx) {
             let off = self.operand(&op.clone(), &ValTy::parse("i64"));
-            let off = self.cast_usize(off);
+            let mut off = self.cast_usize(off);
+            if scale != 1 {
+                let factor = self.int_lit_suffixed(scale as u128, sym::usize);
+                off = self.method_call(off, "wrapping_mul", vec![factor]);
+            }
             base = self.method_call(base, "wrapping_add", vec![off]);
         }
         base
@@ -920,8 +1247,12 @@ impl<'a> ExprCx<'a> {
         // Alloca-backed sources (locals the name table maps) read the slot
         // directly, never `*slot`. The frame pointer is one: `%v_frame`
         // loads read the `frame` local ident, never a `v_frame_1` temporary.
+        // A storage local's ident is already the address of its bytes, so a
+        // whole load of it reads through that pointer below.
         if let Operand::Ssa(src) = &ops[0] {
-            if self.names.locals.contains_key(src) || self.names.aliased(src) {
+            if (self.names.locals.contains_key(src) || self.names.aliased(src))
+                && !self.is_storage_slot(src)
+            {
                 let name = src.clone();
                 return self.ssa_ref(&name);
             }
@@ -932,77 +1263,237 @@ impl<'a> ExprCx<'a> {
             }
         }
         // The IR's opaque pointer may be a field address or an integer
-        // absolute VA. Cast it to the load's result type before dereferencing.
+        // absolute VA. Cast it to the load's result type before reading;
+        // x86 code tolerates any alignment, so the read does too.
         let ptr = self.operand(&ops[0].clone(), &ValTy::parse("ptr"));
         let ptr = dummy_expr_kind(ast::ExprKind::Cast(
             ptr,
             Box::new(self.ptr_to(&v.ty, false)),
         ));
-        let deref = dummy_expr_kind(ast::ExprKind::Unary(ast::UnOp::Deref, ptr));
-        self.wrap_unsafe_expr(deref, v)
+        let read = self.method_call(ptr, "read_unaligned", vec![]);
+        self.wrap_unsafe_expr(read, v)
+    }
+
+    /// `atomicrmw <op> ptr %p, iN %v` as `AtomicXN::from_ptr(p).fetch_<op>(v,
+    /// SeqCst)`. Every recovered ordering is seq_cst on x86 (lock prefix).
+    fn atomicrmw_expr(&mut self, v: &Value) -> Box<ast::Expr> {
+        let operation = v.flags.iter().find_map(|f| f.strip_prefix("op:")).unwrap_or("");
+        let method = match operation {
+            "xchg" => "swap",
+            "add" => "fetch_add",
+            "sub" => "fetch_sub",
+            "and" => "fetch_and",
+            "or" => "fetch_or",
+            "xor" => "fetch_xor",
+            "nand" => "fetch_nand",
+            "max" | "umax" => "fetch_max",
+            "min" | "umin" => "fetch_min",
+            _ => "",
+        };
+        let bits = match (v.ty.int_bits, v.ty.is_ptr) {
+            (Some(b @ (8 | 16 | 32 | 64)), _) => Some(b.to_string()),
+            (_, true) => Some("size".to_string()),
+            _ => None,
+        };
+        let (Some(bits), false, true) = (bits, method.is_empty(), v.operands.len() == 2) else {
+            return self.zero_expr(&v.ty);
+        };
+        let sign = if matches!(operation, "max" | "min") { "i" } else { "u" };
+        let scalar = format!("{sign}{bits}");
+        let atomic = format!("Atomic{}{bits}", sign.to_uppercase());
+        let ptr = self.operand(&v.operands[0].clone(), &ValTy::parse("ptr"));
+        let int_ty = self.named_ty(&scalar);
+        let ptr = dummy_expr_kind(ast::ExprKind::Cast(
+            ptr,
+            Box::new(ast::Ty {
+                id: DUMMY_NODE_ID,
+                kind: ast::TyKind::Ptr(Box::new(int_ty.clone()), ast::Mutability::Mut),
+                span: DUMMY_SP,
+            }),
+        ));
+        let from_ptr = self.path_expr(&["core", "sync", "atomic", &atomic, "from_ptr"]);
+        let cell = dummy_expr_kind(ast::ExprKind::Call(from_ptr, [ptr].into_iter().collect()));
+        let value = self.operand(&v.operands[1].clone(), &ValTy::default());
+        let value = dummy_expr_kind(ast::ExprKind::Cast(value, Box::new(int_ty)));
+        let order = self.path_expr(&["core", "sync", "atomic", "Ordering", "SeqCst"]);
+        let call = self.method_call(cell, method, vec![value, order]);
+        let call = self.wrap_unsafe_expr(call, v);
+        let ty = self.scalar_ty(&v.ty);
+        dummy_expr_kind(ast::ExprKind::Cast(call, Box::new(ty)))
+    }
+
+    /// `cmpxchg ptr %p, iN %e, iN %n` as `rv_cmpxchg_uN(p, e, n)` (image.rs),
+    /// the old value; `compare_exchange` with SeqCst like `lock cmpxchg`.
+    fn cmpxchg_expr(&mut self, v: &Value) -> Box<ast::Expr> {
+        let bits = match (v.ty.int_bits, v.ty.is_ptr) {
+            (Some(b @ (8 | 16 | 32 | 64)), _) => b,
+            (_, true) => 64,
+            _ => 0,
+        };
+        if bits == 0 || v.operands.len() != 3 {
+            return self.unsupported_typed(&format!("the {}-bit cmpxchg", v.ty.raw), &v.ty);
+        }
+        let scalar = format!("u{bits}");
+        let int_ty = self.named_ty(&scalar);
+        let ptr = self.operand(&v.operands[0].clone(), &ValTy::parse("ptr"));
+        let ptr = dummy_expr_kind(ast::ExprKind::Cast(
+            ptr,
+            Box::new(ast::Ty {
+                id: DUMMY_NODE_ID,
+                kind: ast::TyKind::Ptr(Box::new(int_ty.clone()), ast::Mutability::Mut),
+                span: DUMMY_SP,
+            }),
+        ));
+        let mut args = vec![ptr];
+        for k in 1..3 {
+            let e = self.operand(&v.operands[k].clone(), &v.ty);
+            args.push(dummy_expr_kind(ast::ExprKind::Cast(e, Box::new(int_ty.clone()))));
+        }
+        let f = self.path(&format!("rv_cmpxchg_{scalar}"));
+        let call = dummy_expr_kind(ast::ExprKind::Call(f, args.into_iter().collect()));
+        let call = self.wrap_unsafe_expr(call, v);
+        let ty = self.scalar_ty(&v.ty);
+        dummy_expr_kind(ast::ExprKind::Cast(call, Box::new(ty)))
     }
 
     pub(crate) fn call_expr(&mut self, v: &Value) -> Box<ast::Expr> {
         let callee = v.callee.clone().unwrap_or_default();
         if v.callee_indirect {
-            let arg_ty = self.scalar_ty(&v.op_ty);
-            let args: Vec<Box<ast::Expr>> = v
-                .operands
-                .iter()
-                .map(|op| {
-                    let arg = self.operand(op, &v.op_ty);
-                    if v.op_ty.is_ptr {
-                        dummy_expr_kind(ast::ExprKind::Cast(arg, Box::new(arg_ty.clone())))
-                    } else {
-                        arg
-                    }
-                })
-                .collect();
-            let fn_ty = self.indirect_fn_ty(v, &arg_ty);
+            let args = self.site_args(v);
+            let fn_ty = self.site_fn_ty(v, v.ty.int_bits != Some(128));
             let ptr = self.ssa_ref(&callee);
             let callee = self.transmute_fn_ptr(ptr, fn_ty);
             let call = dummy_expr_kind(ast::ExprKind::Call(callee, args.into_iter().collect()));
             return self.wrap_unsafe_expr(call, v);
         }
-        let args: Vec<Box<ast::Expr>> =
-            v.operands.iter().map(|o| self.operand(o, &ValTy::default())).collect();
-        // Strip `f_` prefix from callee names: LLVM uses `@f_sub_...` for
-        // functions but the Rust definition uses `sub_...` (no `f_` prefix).
+        // The callee's printed signature can type a parameter more precisely
+        // than the IR operand (`*mut T` for `ptr`, `u64` for `i64`): `as _`
+        // converts each scalar argument to whatever the parameter is. A
+        // `bool` parameter (an `i1` argument, or a debug-typed `bool`) is out
+        // of reach of an integer `as`, and the operand may be bound as an
+        // integer: test its low bit instead.
         let callee = callee.strip_prefix("f_").unwrap_or(&callee).to_string();
         let name = sanitize_owned(&callee);
+        let intrinsic = callee.starts_with("llvm.");
+        // The memory intrinsics cast their arguments to byte pointers
+        // themselves (see `intrinsic`).
+        let raw_args = callee.starts_with("llvm.memcpy.")
+            || callee.starts_with("llvm.memmove.")
+            || callee.starts_with("llvm.memset.");
+        let arg_tys = v.arg_tys.clone();
+        let args: Vec<Box<ast::Expr>> = v
+            .operands
+            .iter()
+            .enumerate()
+            .map(|(k, o)| {
+                let arg = self.operand(o, &ValTy::default());
+                if matches!(o, Operand::Label(_)) || raw_args {
+                    return arg;
+                }
+                let to_bool = !intrinsic
+                    && !matches!(o, Operand::Bool(_))
+                    && (arg_tys.get(k).is_some_and(|t| t.is_bool)
+                        || crate::image::param_is_bool(&name, k));
+                if to_bool {
+                    let i64_ty = self.scalar_ty(&ValTy::parse("i64"));
+                    let wide = dummy_expr_kind(ast::ExprKind::Cast(arg, Box::new(i64_ty)));
+                    let wide = dummy_expr_kind(ast::ExprKind::Paren(wide));
+                    let low = self.binary(ast::BinOpKind::BitAnd, wide, self.int_lit("1"));
+                    let low = dummy_expr_kind(ast::ExprKind::Paren(low));
+                    return self.binary(ast::BinOpKind::Ne, low, self.int_lit("0"));
+                }
+                self.cast_infer(arg)
+            })
+            .collect();
         if callee.starts_with("llvm.") && !v.opaque {
             return self.intrinsic(&callee, args, v);
         }
-        // Opaque asm has no Rust declaration or recoverable call signature.
-        // Keep a typed placeholder instead of emitting an unresolved symbol.
+        // An instruction the lift left opaque has no Rust spelling: `pause`
+        // is a spin-wait hint; anything else stops the program where it runs
+        // instead of computing a stand-in.
         if v.opaque {
-            let value = if v.ty.is_void {
-                dummy_expr_kind(ast::ExprKind::Block(dummy_block(Vec::new()), None))
+            // `call void (...) @revenant.asm.<mnemonic>(...)`: the variadic
+            // form leaves the parsed callee empty, the text names it.
+            let mnemonic: String = v
+                .text
+                .split_once("@revenant.asm.")
+                .map(|(_, rest)| {
+                    rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect()
+                })
+                .unwrap_or_default();
+            if mnemonic == "pause" {
+                let f = self.path_expr(&["core", "hint", "spin_loop"]);
+                return dummy_expr_kind(ast::ExprKind::Call(f, ThinVec::new()));
+            }
+            let what = if mnemonic.is_empty() {
+                "a call through an undefined pointer".to_string()
             } else {
-                let zero = self.zero_expr(&v.ty);
-                dummy_expr_kind(ast::ExprKind::Cast(zero, Box::new(self.scalar_ty(&v.ty))))
+                format!("the instruction `{mnemonic}`")
             };
-            let sink = self.path_expr(&["core", "hint", "black_box"]);
-            return dummy_expr_kind(ast::ExprKind::Call(
-                sink,
-                [value].into_iter().collect(),
-            ));
+            return self.unsupported_typed(&what, &v.ty);
         }
         let name = if name.is_empty() || name == "_" { "revenant_asm_op".to_string() } else { name };
+        let wrap = self.externs.contains(&name);
+        let name = crate::image::called_ident(&callee).unwrap_or(name);
+        let floats: Vec<bool> = v.arg_tys.iter().map(|t| t.is_float).collect();
+        let ret = if v.ty.is_void { None } else { Some(v.ty.is_float) };
+        if let Some(c_abi) = crate::image::shape_mismatch(&name, &floats, ret) {
+            let args = self.site_args(v);
+            let fn_ty = self.site_fn_ty(v, c_abi);
+            let byte_ptr = ast::Ty {
+                id: DUMMY_NODE_ID,
+                kind: ast::TyKind::Ptr(Box::new(self.named_ty("u8")), ast::Mutability::Not),
+                span: DUMMY_SP,
+            };
+            let ptr = dummy_expr_kind(ast::ExprKind::Cast(self.path(&name), Box::new(byte_ptr)));
+            let callee = self.transmute_fn_ptr(ptr, fn_ty);
+            let call = dummy_expr_kind(ast::ExprKind::Call(callee, args.into_iter().collect()));
+            return self.wrap_unsafe_expr(call, v);
+        }
         let f = self.path(&name);
         let call = dummy_expr_kind(ast::ExprKind::Call(f, args.into_iter().collect()));
-        if self.externs.contains(&name) {
-            return self.wrap_unsafe_expr(call, v);
+        let call = if wrap { self.wrap_unsafe_expr(call, v) } else { call };
+        // Likewise the printed return type can differ from the IR one.
+        if (v.ty.int_bits.is_some() && !v.ty.is_bool) || v.ty.is_ptr || v.ty.is_float {
+            let ty = self.scalar_ty(&v.ty);
+            return dummy_expr_kind(ast::ExprKind::Cast(call, Box::new(ty)));
         }
         call
     }
-    fn indirect_fn_ty(&mut self, v: &Value, arg_ty: &ast::Ty) -> ast::Ty {
-        let inputs: ThinVec<ast::Param> = v
-            .operands
+
+    /// `e as _`: the target type comes from the context (a parameter or the
+    /// function's return type).
+    pub(crate) fn cast_infer(&self, e: Box<ast::Expr>) -> Box<ast::Expr> {
+        let infer = ast::Ty { id: DUMMY_NODE_ID, kind: ast::TyKind::Infer, span: DUMMY_SP };
+        dummy_expr_kind(ast::ExprKind::Cast(e, Box::new(infer)))
+    }
+    /// The arguments of a call typed by the call site: each operand as its
+    /// own IR type, pointers as raw pointers.
+    fn site_args(&mut self, v: &Value) -> Vec<Box<ast::Expr>> {
+        v.operands
             .iter()
-            .map(|_| ast::Param {
+            .zip(v.arg_tys.clone())
+            .map(|(op, ty)| {
+                let arg = self.operand(op, &ty);
+                if ty.is_ptr {
+                    dummy_expr_kind(ast::ExprKind::Cast(arg, Box::new(self.scalar_ty(&ty))))
+                } else {
+                    arg
+                }
+            })
+            .collect()
+    }
+
+    /// The function pointer type a call site implies: its operand types and
+    /// result, through the C ABI or the Rust one.
+    fn site_fn_ty(&mut self, v: &Value, c_abi: bool) -> ast::Ty {
+        let inputs: ThinVec<ast::Param> = v
+            .arg_tys
+            .clone()
+            .iter()
+            .map(|ty| ast::Param {
                 attrs: ast::AttrVec::new(),
-                ty: Box::new(arg_ty.clone()),
+                ty: Box::new(self.scalar_ty(ty)),
                 pat: Box::new(ast::Pat {
                     id: DUMMY_NODE_ID,
                     kind: ast::PatKind::Wild,
@@ -1018,16 +1509,24 @@ impl<'a> ExprCx<'a> {
         } else {
             ast::FnRetTy::Ty(Box::new(self.scalar_ty(&v.ty)))
         };
-        let abi = ast::Extern::Explicit(
-            ast::StrLit {
-                symbol: sym::C,
-                suffix: None,
-                symbol_unescaped: sym::C,
-                style: ast::StrStyle::Cooked,
-                span: DUMMY_SP,
-            },
-            DUMMY_SP,
-        );
+        // A lifted function is a Rust `fn`, which returns a 128-bit pair in
+        // rax:rdx; `extern "C"` returns i128 in xmm0 on Win64. A pair-
+        // returning indirect call (a vtable method handing back `&dyn Any`)
+        // targets lifted code, so it calls through the Rust ABI.
+        let abi = if !c_abi {
+            ast::Extern::None
+        } else {
+            ast::Extern::Explicit(
+                ast::StrLit {
+                    symbol: sym::C,
+                    suffix: None,
+                    symbol_unescaped: sym::C,
+                    style: ast::StrStyle::Cooked,
+                    span: DUMMY_SP,
+                },
+                DUMMY_SP,
+            )
+        };
         ast::Ty {
             id: DUMMY_NODE_ID,
             kind: ast::TyKind::FnPtr(Box::new(ast::FnPtrTy {
@@ -1117,18 +1616,31 @@ impl<'a> ExprCx<'a> {
             let l = it.next().unwrap();
             return self.method_call(l, "swap_bytes", vec![]);
         }
+        // The memory intrinsics take byte pointers: `as _` cannot name the
+        // pointee, so the arguments come raw and are cast here.
+        let byte_ptr = |cx: &mut Self, e: Box<ast::Expr>, m: ast::Mutability| {
+            let u8_ty = cx.named_ty("u8");
+            let ty = ast::Ty {
+                id: DUMMY_NODE_ID,
+                kind: ast::TyKind::Ptr(Box::new(u8_ty), m),
+                span: DUMMY_SP,
+            };
+            dummy_expr_kind(ast::ExprKind::Cast(e, Box::new(ty)))
+        };
         if name.starts_with("llvm.memcpy.") || name.starts_with("llvm.memmove.") {
             if args.len() >= 3 {
                 let mut it = args.into_iter();
-                let dst = it.next().unwrap();
-                let src = it.next().unwrap();
+                let dst = byte_ptr(self, it.next().unwrap(), ast::Mutability::Mut);
+                let src = byte_ptr(self, it.next().unwrap(), ast::Mutability::Not);
                 let len = it.next().unwrap();
                 let len = self.cast_usize(len);
-                // `std::ptr::copy_nonoverlapping(src, dst, len)`.
-                let f = self.path_expr(&["std", "ptr", "copy_nonoverlapping"]);
+                // `rv_mem_copy(dst, src, len)` (image.rs): LLVM's memcpy lets
+                // the source equal the destination and a zero length come
+                // with null, both of which `core::ptr`'s checks reject.
+                let f = self.path("rv_mem_copy");
                 let call = dummy_expr_kind(ast::ExprKind::Call(
                     f,
-                    [src, dst, len].into_iter().collect(),
+                    [dst, src, len].into_iter().collect(),
                 ));
                 return self.wrap_unsafe_expr(call, v);
             }
@@ -1137,11 +1649,13 @@ impl<'a> ExprCx<'a> {
         if name.starts_with("llvm.memset.") && !args.is_empty() {
             if args.len() >= 3 {
                 let mut it = args.into_iter();
-                let dst = it.next().unwrap();
+                let dst = byte_ptr(self, it.next().unwrap(), ast::Mutability::Mut);
                 let val = it.next().unwrap();
+                let u8_ty = self.named_ty("u8");
+                let val = dummy_expr_kind(ast::ExprKind::Cast(val, Box::new(u8_ty)));
                 let len = it.next().unwrap();
                 let len = self.cast_usize(len);
-                let f = self.path_expr(&["std", "ptr", "write_bytes"]);
+                let f = self.path("rv_mem_set");
                 let call = dummy_expr_kind(ast::ExprKind::Call(
                     f,
                     [dst, val, len].into_iter().collect(),
@@ -1154,13 +1668,68 @@ impl<'a> ExprCx<'a> {
             let f = self.path_expr(&["std", "process", "abort"]);
             return dummy_expr_kind(ast::ExprKind::Call(f, ThinVec::new()));
         }
-        // Unknown intrinsic: zero of the result type.
-        self.zero_expr(&v.ty)
+        // An intrinsic with no Rust spelling stops the program where it runs.
+        self.unsupported_typed(&format!("the intrinsic `{name}`"), &v.ty)
+    }
+
+    /// `rv_unsupported("...")` (image.rs): the `!` call standing for an
+    /// operation the emitter cannot spell.
+    fn unsupported(&mut self, what: &str) -> Box<ast::Expr> {
+        let f = self.path("rv_unsupported");
+        let lit = dummy_expr_kind(ast::ExprKind::Lit(token::Lit::new(
+            token::LitKind::Str,
+            Symbol::intern(&what.replace('\\', "\\\\").replace('"', "\\\"")),
+            None,
+        )));
+        dummy_expr_kind(ast::ExprKind::Call(f, [lit].into_iter().collect()))
+    }
+
+    /// `unsupported` typed as `ty`: `if true { rv_unsupported(..) } else {
+    /// 0 as T }`. A local bound to a bare `!` call falls back to `()`
+    /// (rustc rejects that around unsafe calls); the else arm only names
+    /// the type and never runs.
+    fn unsupported_typed(&mut self, what: &str, ty: &ValTy) -> Box<ast::Expr> {
+        let call = self.unsupported(what);
+        if ty.is_void {
+            return call;
+        }
+        let zero = self.zero_expr(ty);
+        let typed = dummy_expr_kind(ast::ExprKind::Cast(zero, Box::new(self.scalar_ty(ty))));
+        let els = dummy_expr_kind(ast::ExprKind::Block(
+            dummy_block(vec![dummy_stmt(ast::StmtKind::Expr(typed))]),
+            None,
+        ));
+        dummy_expr_kind(ast::ExprKind::If(
+            self.bool_lit(true),
+            dummy_block(vec![dummy_stmt(ast::StmtKind::Expr(call))]),
+            Some(els),
+        ))
     }
 
     fn extract_expr(&mut self, v: &Value) -> Box<ast::Expr> {
         if let Some(Operand::Ssa(name)) = v.operands.first() {
             let name = name.clone();
+            // A `cmpxchg` local holds the old value (field 0); field 1, the
+            // success bit, is whether it matched the expected operand.
+            if v.opcode == "extractvalue"
+                && matches!(v.operands.get(1), Some(Operand::Int(i)) if i.trim() == "1")
+            {
+                if let Some(cx) = self.values.lookup(&name).filter(|c| c.opcode == "cmpxchg").cloned() {
+                    if cx.operands.len() == 3 {
+                        let ty = self.scalar_ty(&cx.ty);
+                        let old = self.ssa_ref(&name);
+                        let old = dummy_expr_kind(ast::ExprKind::Cast(old, Box::new(ty.clone())));
+                        let expected = self.operand(&cx.operands[1], &cx.ty);
+                        let expected = dummy_expr_kind(ast::ExprKind::Cast(expected, Box::new(ty)));
+                        let eq = self.binary(
+                            ast::BinOpKind::Eq,
+                            dummy_expr_kind(ast::ExprKind::Paren(old)),
+                            dummy_expr_kind(ast::ExprKind::Paren(expected)),
+                        );
+                        return dummy_expr_kind(ast::ExprKind::Paren(eq));
+                    }
+                }
+            }
             return self.ssa_ref(&name);
         }
         self.zero_expr(&v.ty)
@@ -1227,6 +1796,17 @@ impl<'a> ExprCx<'a> {
     }
 
     fn cast_usize(&mut self, e: Box<ast::Expr>) -> Box<ast::Expr> {
+        // `72 as _ as usize` leaves the inner `_` uninferable (E0282): a
+        // constant memcpy length arrives as an inferred cast, so retarget it.
+        let inferred = matches!(&e.kind, ast::ExprKind::Cast(_, ty) if matches!(ty.kind, ast::TyKind::Infer));
+        let e = if inferred {
+            match (*e).kind {
+                ast::ExprKind::Cast(inner, _) => inner,
+                _ => unreachable!(),
+            }
+        } else {
+            e
+        };
         dummy_expr_kind(ast::ExprKind::Cast(e, Box::new(self.usize_ty())))
     }
 
@@ -1388,10 +1968,16 @@ impl<'a> ExprCx<'a> {
             }
             _ => {}
         }
-        let e = self.operand(&op.clone(), &ValTy::parse("i32"));
+        // Numerics are unsigned by default: `icmp` on bare `1` should test
+        // `1u32 != 0`, never `1i64 != 0` (E0277 against u32 operands).
+        let want = if matches!(op, Operand::Int(_)) {
+            ValTy::parse("u32")
+        } else {
+            ValTy::parse("i32")
+        };
+        let e = self.operand(&op.clone(), &want);
         self.binary(ast::BinOpKind::Ne, e, self.int_lit("0"))
     }
-
     /// Wrap in `unsafe { .. }` when the expression does raw-pointer work or
     /// calls a foreign function.
     pub(crate) fn wrap_unsafe_expr(&mut self, e: Box<ast::Expr>, v: &Value) -> Box<ast::Expr> {
@@ -1427,7 +2013,7 @@ impl<'a> ExprCx<'a> {
 
     /// `*p = v;` statement for a parsed store. Alloca-backed destinations
     /// (locals the name table maps) lower to direct assignment (`slot = v`),
-    /// never `*slot`.
+    /// never `*slot`; a storage local writes through the pointer it binds.
     pub(crate) fn store_stmt(&mut self, v: &Value) -> ast::Stmt {
         let ops = v.operands.clone();
         if ops.len() < 2 {
@@ -1436,7 +2022,9 @@ impl<'a> ExprCx<'a> {
         // `store <val>, <ptr>`: value first, pointer second.
         let val = self.operand(&ops[0].clone(), &v.op_ty);
         if let Operand::Ssa(dst) = &ops[1] {
-            if self.names.locals.contains_key(dst) || self.names.aliased(dst) {
+            if (self.names.locals.contains_key(dst) || self.names.aliased(dst))
+                && !self.is_storage_slot(dst)
+            {
                 let val = match self.local_tys.get(dst).cloned() {
                     Some((crate::ir::Ty::Int(bits), di))
                         if Some(bits) != v.op_ty.int_bits =>
@@ -1448,6 +2036,20 @@ impl<'a> ExprCx<'a> {
                         let target = self.types.ty(&ty, &di);
                         dummy_expr_kind(ast::ExprKind::Cast(val, Box::new(target)))
                     }
+                    // Same width with the other signedness: convert to
+                    // whatever the local was declared as.
+                    Some((
+                        crate::ir::Ty::Int(_)
+                        | crate::ir::Ty::Ptr(_)
+                        | crate::ir::Ty::Float
+                        | crate::ir::Ty::Double,
+                        _,
+                    )) if (v.op_ty.int_bits.is_some() && !v.op_ty.is_bool)
+                        || v.op_ty.is_ptr
+                        || v.op_ty.is_float =>
+                    {
+                        self.cast_infer(val)
+                    }
                     _ => val,
                 };
                 let slot = self.ssa_ref(dst);
@@ -1458,11 +2060,20 @@ impl<'a> ExprCx<'a> {
         let ptr = self.operand(&ops[1].clone(), &ValTy::parse("ptr"));
         let ptr =
             dummy_expr_kind(ast::ExprKind::Cast(ptr, Box::new(self.ptr_to(&v.op_ty, true))));
-        let deref = dummy_expr_kind(ast::ExprKind::Unary(ast::UnOp::Deref, ptr));
-        let assign = dummy_expr_kind(ast::ExprKind::Assign(deref, val, DUMMY_SP));
-        let block = dummy_block(vec![dummy_stmt(ast::StmtKind::Semi(assign))]);
+        let write = self.method_call(ptr, "write_unaligned", vec![val]);
+        let block = dummy_block(vec![dummy_stmt(ast::StmtKind::Semi(write))]);
         let unsafe_blk = make_unsafe(dummy_expr_kind(ast::ExprKind::Block(block, None)));
         dummy_stmt(ast::StmtKind::Expr(unsafe_blk))
+    }
+
+    /// A local declared as storage (an array, a vector slot, a wide integer:
+    /// `is_storage_local`) binds a pointer to its bytes, so whole loads and
+    /// stores go through that pointer. The frame and spill aliases keep
+    /// their own handling.
+    fn is_storage_slot(&self, name: &str) -> bool {
+        name != "v_frame"
+            && !self.names.aliased(name)
+            && self.local_tys.get(name).is_some_and(|(ty, _)| is_storage_local(ty))
     }
 }
 /// Normalized enum item name from the function's return DI composite, when
@@ -1613,4 +2224,127 @@ pub(crate) fn make_unsafe(e: Box<ast::Expr>) -> Box<ast::Expr> {
             })
         }
     }
+}
+
+/// The `icmp`/`fcmp` predicate among a compare's flags. LLVM prints
+/// `samesign` (and fast-math flags on `fcmp`) before the predicate, so the
+/// first flag is not always it.
+fn cmp_predicate(v: &Value) -> Option<String> {
+    const PREDICATES: &[&str] = &[
+        "eq", "ne", "ugt", "uge", "ult", "ule", "sgt", "sge", "slt", "sle", "false", "true",
+        "oeq", "ogt", "oge", "olt", "ole", "one", "ord", "ueq", "une", "uno",
+    ];
+    v.flags.iter().find(|f| PREDICATES.contains(&f.as_str())).cloned()
+}
+
+/// An aggregate IR type's shape, from its printed text.
+enum Aggregate {
+    /// `[N x T]` / `<N x T>`: the element type.
+    Sequence(String),
+    /// `{ T1, T2 }` (`<{ ... }>` packed): field types and packedness.
+    Struct(Vec<String>, bool),
+}
+
+/// Top-level comma split of an aggregate's member list.
+fn split_members(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for c in s.chars() {
+        match c {
+            '[' | '{' | '<' | '(' => depth += 1,
+            ']' | '}' | '>' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(cur.trim().to_string());
+                cur.clear();
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+fn ir_text_aggregate(t: &str) -> Option<Aggregate> {
+    let t = t.trim();
+    if let Some(inner) = t.strip_prefix("<{").and_then(|s| s.strip_suffix("}>")) {
+        return Some(Aggregate::Struct(split_members(inner), true));
+    }
+    if let Some(inner) = t.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        return Some(Aggregate::Struct(split_members(inner), false));
+    }
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .or_else(|| t.strip_prefix('<').and_then(|s| s.strip_suffix('>')))?;
+    let (_, elt) = inner.split_once(" x ")?;
+    Some(Aggregate::Sequence(elt.trim().to_string()))
+}
+
+/// Byte size and alignment of an IR type from its printed text (x86-64
+/// data layout); `None` for named types this text cannot resolve.
+fn ir_text_layout(t: &str) -> Option<(u64, u64)> {
+    let t = t.trim();
+    match t {
+        "ptr" => return Some((8, 8)),
+        "half" | "bfloat" => return Some((2, 2)),
+        "float" => return Some((4, 4)),
+        "double" => return Some((8, 8)),
+        "x86_fp80" | "fp128" => return Some((16, 16)),
+        _ => {}
+    }
+    if let Some(bits) = t.strip_prefix('i').and_then(|b| b.parse::<u64>().ok()) {
+        let size = bits.div_ceil(8).next_power_of_two();
+        return Some((size, size.min(16)));
+    }
+    let count = |s: &str| -> Option<u64> {
+        let s = s.trim();
+        let inner = s
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .or_else(|| s.strip_prefix('<').and_then(|s| s.strip_suffix('>')))?;
+        inner.split_once(" x ")?.0.trim().parse().ok()
+    };
+    match ir_text_aggregate(t)? {
+        Aggregate::Sequence(elt) => {
+            let (size, align) = ir_text_layout(&elt)?;
+            let n = count(t)?;
+            if t.starts_with('<') {
+                let total = (n * size).next_power_of_two();
+                Some((total, total.min(16)))
+            } else {
+                Some((n * size, align))
+            }
+        }
+        Aggregate::Struct(fields, packed) => {
+            let mut offset = 0u64;
+            let mut max_align = 1u64;
+            for field in &fields {
+                let (size, align) = ir_text_layout(field)?;
+                let align = if packed { 1 } else { align };
+                offset = offset.next_multiple_of(align) + size;
+                max_align = max_align.max(align);
+            }
+            Some((offset.next_multiple_of(max_align), max_align))
+        }
+    }
+}
+
+/// Byte offset of field `index` in a struct with these field types.
+fn struct_field_offset(fields: &[String], packed: bool, index: usize) -> u64 {
+    let mut offset = 0u64;
+    for (k, field) in fields.iter().enumerate() {
+        let (size, align) = ir_text_layout(field).unwrap_or((8, 8));
+        let align = if packed { 1 } else { align };
+        offset = offset.next_multiple_of(align);
+        if k == index {
+            return offset;
+        }
+        offset += size;
+    }
+    offset
 }

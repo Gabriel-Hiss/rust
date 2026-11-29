@@ -36,8 +36,8 @@ DEFAULT_DECOMPILE = (
     / "revenant-decompile.exe"
 )
 DEFAULT_RUSTC = (
-    REPO / "rust" / "build" / "x86_64-pc-windows-msvc" / "stage1" / "bin"
-    / "rustc.exe"
+    REPO / "rust" / "build" / "host" / "stage1-rustc" / "x86_64-pc-windows-msvc"
+    / "release" / "rustc-main.exe"
 )
 DEFAULT_SYSROOT = REPO / "rust" / "build" / "host" / "stage1"
 DEFAULT_LIBDB = REPO / "target" / "fidelity-tools" / "libdb.json"

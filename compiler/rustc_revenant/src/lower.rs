@@ -95,6 +95,7 @@ fn fn_sig(func: &Func, types: &mut dyn TypeBuilder, di: &FuncDiSig<'_>) -> ast::
                 .filter(|ty| !matches!(**ty, DiTy::None))
                 .or(local_di)
                 .unwrap_or(&DiTy::None);
+            let param_di = if matches!(p.ty, Ty::Float | Ty::Double) { &DiTy::None } else { param_di };
             ast::Param {
                 attrs: AttrVec::new(),
                 ty: Box::new(types.ty(&p.ty, param_di)),
@@ -105,7 +106,21 @@ fn fn_sig(func: &Func, types: &mut dyn TypeBuilder, di: &FuncDiSig<'_>) -> ast::
             }
         })
         .collect();
-    let di_ret = di.ret.unwrap_or(&DiTy::None);
+    // A return the source stage widened (a rax:rdx pair packed into i128)
+    // still carries the debug type of the pair, and a floating-point
+    // result can carry an integer debug type: the IR type is the truth.
+    // So it is for `bool`: the body returns an `i1` bare and casts any
+    // other integer with `as _`, which reaches no `bool` (a debug-typed
+    // `bool` returned in `al`) and which a `bool` cannot take (an `i1`
+    // whose debug type is the integer the lift saw in rax).
+    let di_is_bool = matches!(di.ret, Some(DiTy::Basic { name, .. }) if name == "bool");
+    let di_ret = match func.ret {
+        Ty::Int(bits) if bits > 64 => &DiTy::None,
+        Ty::Int(1) => &DiTy::None,
+        Ty::Int(_) if di_is_bool => &DiTy::None,
+        Ty::Float | Ty::Double | Ty::Half | Ty::X86Fp80 | Ty::Fp128 => &DiTy::None,
+        _ => di.ret.unwrap_or(&DiTy::None),
+    };
     let output = if matches!(func.ret, Ty::Void) && matches!(di_ret, DiTy::None) {
         ast::FnRetTy::Default(DUMMY_SP)
     } else {
@@ -130,7 +145,58 @@ pub(crate) fn lower_module(
     bodies: &mut impl BodyBuilder,
 ) -> ast::Crate {
     let mut items: Vec<ast::Item> = types.preamble_items(module);
+    // Which parameters print as `bool`: a call site passes an integer there
+    // with `!= 0`, since no integer `as` reaches `bool`. The printed type
+    // follows debug info as well as the IR type, so it is read off the
+    // signature itself.
     for f in &module.funcs {
+        let float = |t: &Ty| {
+            matches!(t, Ty::Half | Ty::BFloat | Ty::Float | Ty::Double | Ty::X86Fp80 | Ty::Fp128)
+        };
+        // A variadic callee takes more arguments than it declares, and
+        // Win64 passes its floating-point ones in both register files: its
+        // calls stay direct.
+        if !f.vararg {
+            let ret = if matches!(f.ret, Ty::Void) { None } else { Some(float(&f.ret)) };
+            crate::image::set_shape(
+                &crate::image::function_ident(&f.name, f.di_name.as_deref()),
+                f.params.iter().map(|p| float(&p.ty)).collect(),
+                ret,
+                f.is_decl,
+            );
+        }
+        let di = di_sig(f);
+        let sig = fn_sig(f, types, &di);
+        let bools: Vec<bool> = sig
+            .decl
+            .inputs
+            .iter()
+            .map(|p| matches!(&p.ty.kind, ast::TyKind::Path(None, path)
+                if path.segments.len() == 1 && path.segments[0].ident.name.as_str() == "bool"))
+            .collect();
+        if bools.contains(&true) {
+            crate::image::set_bool_params(&sanitize_ident(&f.name), bools.clone());
+            if let Some(di_name) = f.di_name.as_deref() {
+                crate::image::set_bool_params(&sanitize_ident(di_name), bools);
+            }
+        }
+    }
+    for f in &module.funcs {
+        // Segment-base reads are inline asm helpers, the x86 instruction
+        // helpers wrap `core::arch` intrinsics, and the C memory routines
+        // Rust's own runtime declares are Rust shims; the image items define
+        // all three.
+        if f.is_decl
+            && (f.name.starts_with("revenant.segbase.")
+                || f.name.starts_with("revenant.x86.")
+                || crate::image::is_runtime_memory_routine(&f.name))
+        {
+            continue;
+        }
+        // The panic runtime's entry is the host std's (see image.rs).
+        if !f.is_decl && crate::image::is_panic_entry(f) {
+            continue;
+        }
         items.push(lower_func(f, types, bodies));
     }
     ast::Crate {

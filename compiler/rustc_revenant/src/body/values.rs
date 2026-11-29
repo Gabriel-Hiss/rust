@@ -78,6 +78,8 @@ pub(crate) struct Value {
     /// Operand type as printed (shared by both operands for most opcodes).
     pub(crate) op_ty: ValTy,
     pub(crate) operands: Vec<Operand>,
+    /// For `call`/`invoke`: each argument's IR type, by position.
+    pub(crate) arg_tys: Vec<ValTy>,
     /// Extra flags parsed from the text: `nuw`/`nsw`, predicate for
     /// `icmp`/`fcmp`, `inbounds` for `getelementptr`, calling convention
     /// noise is dropped.
@@ -99,6 +101,7 @@ impl Value {
             ty: ValTy::parse("void"),
             op_ty: ValTy::default(),
             operands: Vec::new(),
+            arg_tys: Vec::new(),
             flags: Vec::new(),
             callee: None,
             callee_indirect: false,
@@ -328,17 +331,20 @@ fn split_ty_val(s: &str) -> Option<usize> {
         match bytes[i] {
             b'(' if depth == 0 => {
                 let prefix = s[..i].trim_end();
-                let opcode = prefix.rsplit([' ', '\t']).next().unwrap_or("");
-                let opcode = if opcode == "inbounds" || opcode == "nuw" || opcode == "nsw" {
-                    prefix[..prefix.rfind([' ', '\t']).unwrap_or(0)]
-                        .rsplit([' ', '\t'])
-                        .next()
-                        .unwrap_or("")
-                } else {
-                    opcode
-                };
-                if is_const_expr_opcode(opcode) {
-                    return prefix.rfind([' ', '\t']).map(|sp| sp + 1);
+                // The value starts at the opcode, before any flags between it
+                // and `(` (`getelementptr inbounds (...)`).
+                let token = |at: usize| prefix[at..].split([' ', '\t']).next().unwrap_or("");
+                let mut start = prefix.rfind([' ', '\t']).map_or(0, |sp| sp + 1);
+                while matches!(
+                    token(start),
+                    "inbounds" | "nuw" | "nsw" | "nusw" | "inrange" | "exact" | "disjoint"
+                ) && start > 0
+                {
+                    let before = prefix[..start].trim_end();
+                    start = before.rfind([' ', '\t']).map_or(0, |sp| sp + 1);
+                }
+                if is_const_expr_opcode(token(start)) {
+                    return if start == 0 { None } else { Some(start) };
                 }
                 depth += 1;
             }
@@ -422,8 +428,18 @@ fn parse_value_token(tok: &str, ty: &ValTy) -> Operand {
     if matches!(tok, "null" | "none" | "zeroinitializer" | "undef" | "poison") {
         return Operand::Null;
     }
-    if ty.is_float {
+    let decimal_float = tok.contains(['.', 'e']) && tok.parse::<f64>().is_ok();
+    // Newer LLVM prints hex float bits as `f0x...`, and special values by
+    // name: `+inf`, `-qnan`, `+nan(0x1)`, `-snan(0x2)`.
+    let unsigned = tok.trim_start_matches(['-', '+']);
+    let hex_float = unsigned.starts_with("f0x")
+        || unsigned == "inf"
+        || unsigned == "qnan"
+        || unsigned.starts_with("nan(")
+        || unsigned.starts_with("snan(");
+    if ty.is_float || decimal_float || hex_float {
         if tok.parse::<f64>().is_ok()
+            || hex_float
             || tok.starts_with("0x")
             || tok.starts_with("-0x")
         {
@@ -483,6 +499,7 @@ fn parse_value(insn: &Insn) -> Value {
         ty: ValTy::default(),
         op_ty: ValTy::default(),
         operands: Vec::new(),
+        arg_tys: Vec::new(),
         flags: Vec::new(),
         callee: None,
         callee_indirect: false,
@@ -497,10 +514,14 @@ fn parse_value(insn: &Insn) -> Value {
         "select" => parse_select(rest, &mut v),
         "load" => parse_typed_first(rest, &mut v),
         "atomicrmw" => parse_atomicrmw(rest, &mut v),
-        "cmpxchg" => parse_typed_first(rest, &mut v),
+        "cmpxchg" => parse_cmpxchg(rest, &mut v),
         "store" => parse_store(rest, &mut v),
         "alloca" => parse_alloca(rest, &mut v),
-        "extractvalue" | "extractelement" => parse_generic(rest, &mut v),
+        "extractvalue" => {
+            parse_generic(rest, &mut v);
+            type_flag_pair_field(&mut v);
+        }
+        "extractelement" => parse_generic(rest, &mut v),
         "insertvalue" | "insertelement" | "shufflevector" => parse_insert(rest, &mut v),
         "ptrtoint" | "inttoptr" | "bitcast" | "trunc" | "zext" | "sext"
         | "fptoui" | "fptosi" | "uitofp" | "sitofp" | "fptrunc" | "fpext"
@@ -549,7 +570,8 @@ pub(crate) fn parse_insert(rest: &str, v: &mut Value) {
 
 pub(crate) fn take_flags(rest: &mut &str, v: &mut Value) {
     const FLAGS: &[&str] = &[
-        "nuw", "nsw", "exact", "inbounds", "nneg", "fast", "nnan", "ninf", "nsz", "arcp",
+        "nuw", "nsw", "exact", "inbounds", "nneg", "disjoint", "samesign", "inrange", "fast",
+        "nnan", "ninf", "nsz", "arcp",
         "contract", "afn", "reassoc", "volatile", "atomic", "unordered", "monotonic",
         "acquire", "release", "acq_rel", "seq_cst", "tail", "notail", "musttail", "fastcc",
     ];
@@ -593,9 +615,12 @@ pub(crate) fn parse_generic(rest: &str, v: &mut Value) {
 }
 
 fn parse_atomicrmw(rest: &str, v: &mut Value) {
-    let Some((_, rest)) = rest.trim_start().split_once(char::is_whitespace) else {
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix("volatile").map(str::trim_start).unwrap_or(rest);
+    let Some((operation, rest)) = rest.split_once(char::is_whitespace) else {
         return;
     };
+    v.flags.push(format!("op:{operation}"));
     let parts = split_operands(rest);
     if parts.len() < 2 {
         return;
@@ -615,6 +640,51 @@ fn parse_atomicrmw(rest: &str, v: &mut Value) {
     v.op_ty = ty;
     v.operands.push(ptr);
     v.operands.push(value);
+}
+
+/// `cmpxchg [weak] [volatile] ptr %p, iN %expected, iN %new <ord> <ord>`:
+/// operands `[p, expected, new]`, typed as the old value it yields.
+fn parse_cmpxchg(rest: &str, v: &mut Value) {
+    let mut rest = rest.trim_start();
+    for word in ["weak", "volatile"] {
+        rest = rest.strip_prefix(word).map(str::trim_start).unwrap_or(rest);
+    }
+    let parts = split_operands(rest);
+    if parts.len() < 3 {
+        return;
+    }
+    let mut new = parts[2].trim();
+    while let Some((head, word)) = new.rsplit_once(char::is_whitespace) {
+        let word = word.trim();
+        if !matches!(word, "unordered" | "monotonic" | "acquire" | "release" | "acq_rel" | "seq_cst")
+            && !word.starts_with("syncscope(")
+        {
+            break;
+        }
+        new = head.trim_end();
+    }
+    let (_, ptr) = parse_typed_operand(&parts[0]);
+    let (_, expected) = parse_typed_operand(&parts[1]);
+    let (ty, new) = parse_typed_operand(new);
+    v.ty = ty.clone();
+    v.op_ty = ty;
+    v.operands.extend([ptr, expected, new]);
+}
+
+/// `extractvalue { iN, i1 } %agg, K` reads field K's type; the `{ iN, i1 }`
+/// pair is the shape `cmpxchg` yields (old value, success).
+fn type_flag_pair_field(v: &mut Value) {
+    let Some(fields) = v.ty.raw.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return;
+    };
+    let fields: Vec<&str> = fields.split(',').map(str::trim).collect();
+    let index = match v.operands.get(1) {
+        Some(Operand::Int(text)) => text.trim().parse::<usize>().ok(),
+        _ => None,
+    };
+    if let ([value, "i1"], Some(index @ (0 | 1))) = (fields.as_slice(), index) {
+        v.ty = ValTy::parse(if index == 0 { value } else { "i1" });
+    }
 }
 
 fn parse_typed_first(rest: &str, v: &mut Value) {
@@ -787,7 +857,22 @@ fn parse_call(rest: &str, v: &mut Value) {
     if let Some(paren) = rest.find('(') {
         let head = rest[..paren].trim();
         let args_text = &rest[paren + 1..];
-        let args_text = args_text.rsplit_once(')').map(|(a, _)| a).unwrap_or(args_text);
+        // The argument list ends at its matching paren: operand bundles
+        // (`[ "funclet"(token %pad) ]`) and attribute groups follow it.
+        let mut depth = 0i32;
+        let mut end = args_text.len();
+        for (i, c) in args_text.char_indices() {
+            match c {
+                '(' | '[' | '{' | '<' => depth += 1,
+                ')' if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                ')' | ']' | '}' | '>' => depth -= 1,
+                _ => {}
+            }
+        }
+        let args_text = &args_text[..end];
         // Head: `<ret-ty> <callee>` possibly with attributes between.
         if let Some(at) = head.rfind('@') {
             let callee = head[at + 1..].trim().trim_matches('"').to_string();
@@ -802,7 +887,13 @@ fn parse_call(rest: &str, v: &mut Value) {
             v.callee_indirect = true;
             v.ty = ValTy::parse(head[..pct].trim().rsplit([' ', '\t']).next().unwrap_or("i32"));
         } else {
-            // Intrinsic without sigil? treat whole head as opaque.
+            // No callee symbol: `invoke i64 poison(...)` (a call the
+            // optimizer proved unreachable) or an inline asm head. The
+            // result type is the token before a poison/undef callee.
+            let toks: Vec<&str> = head.split_whitespace().collect();
+            if toks.len() >= 2 && matches!(toks[toks.len() - 1], "poison" | "undef" | "null") {
+                v.ty = ValTy::parse(toks[toks.len() - 2]);
+            }
             v.opaque = true;
         }
         // Return type is the token before the callee.
@@ -815,9 +906,10 @@ fn parse_call(rest: &str, v: &mut Value) {
             let a = strip_param_attrs(a);
             let (ty, op) = parse_typed_operand(&a);
             if v.op_ty.raw.is_empty() {
-                v.op_ty = ty;
+                v.op_ty = ty.clone();
             }
             v.operands.push(op);
+            v.arg_tys.push(ty);
         }
         rest = "";
     }

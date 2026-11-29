@@ -27,6 +27,55 @@ use super::expr::{ExprCx, sanitize_owned, semi};
 use super::values::{Operand, Terminator, ValTy, Values};
 use super::{dummy_block, dummy_expr_kind, dummy_stmt};
 
+/// `REVENANT_TIME=1`: each phase of a large function's lowering on stderr.
+fn phase_clock(func: &Func) -> impl FnMut(&str) + use<> {
+    let insns: usize = func.blocks.iter().map(|b| b.insns.len()).sum();
+    let on = insns > 20_000 && std::env::var_os("REVENANT_TIME").is_some();
+    let name = func.name.clone();
+    let mut clock = std::time::Instant::now();
+    move |phase: &str| {
+        if on {
+            eprintln!("revenant: {name} ({insns} insns) {phase} {:.1}s", clock.elapsed().as_secs_f64());
+            clock = std::time::Instant::now();
+        }
+    }
+}
+
+/// The `align N` of an `alloca` instruction's text.
+fn alloca_align(text: &str) -> Option<u64> {
+    let rest = &text[text.rfind(", align ")? + ", align ".len()..];
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// The local names (`%x`, `%"a b"`, `%7`) an instruction's text mentions,
+/// without the `%`, quoted names without their quotes.
+fn local_mentions(text: &str) -> impl Iterator<Item = &str> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while at < bytes.len() {
+            let pct = at + text[at..].find('%')?;
+            let start = pct + 1;
+            if bytes.get(start) == Some(&b'"') {
+                let end = text[start + 1..].find('"').map_or(bytes.len(), |e| start + 1 + e);
+                at = end + 1;
+                return Some(&text[start + 1..end]);
+            }
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'$' | b'.' | b'_' | b'-'))
+            {
+                end += 1;
+            }
+            at = end.max(start);
+            if end > start {
+                return Some(&text[start..end]);
+            }
+        }
+        None
+    })
+}
+
 pub(crate) struct FlowCx<'a> {
     func: &'a Func,
     expr: ExprCx<'a>,
@@ -41,11 +90,16 @@ pub(crate) struct FlowCx<'a> {
     /// loop label stack (for `continue` targeting).
     loop_labels: Vec<Option<String>>,
     label_counter: u32,
+    /// Whether any param or local carries a DI signedness for
+    /// [`Self::value_signed`] to find.
+    di_slots: bool,
 }
 
 impl<'a> FlowCx<'a> {
     pub(crate) fn new(func: &'a Func, types: &'a mut dyn TypeBuilder) -> FlowCx<'a> {
+        let mut lap = phase_clock(func);
         let mut expr = ExprCx::for_func(func, types);
+        lap("values");
         // One SSA table shared with the expression context; `bound` tells
         // `ssa_ref` which names will get a `let` (so a bare entry in
         // `names.ssa` can never masquerade as a binding).
@@ -73,6 +127,7 @@ impl<'a> FlowCx<'a> {
         }
         let multi_use = count_ssa_uses(func, &expr.values);
         expr.bound = multi_use.clone();
+        lap("uses");
         FlowCx {
             func,
             expr,
@@ -82,6 +137,8 @@ impl<'a> FlowCx<'a> {
             multi_use,
             loop_labels: Vec::new(),
             label_counter: 0,
+            di_slots: func.params.iter().any(|p| ExprCx::di_signed(&p.di_ty).is_some())
+                || func.locals.iter().any(|l| ExprCx::di_signed(&l.di_ty).is_some()),
         }
     }
 
@@ -90,7 +147,9 @@ impl<'a> FlowCx<'a> {
         // `load`s means the local is just a spill of `<src>` (typically a
         // parameter). Map the alloca's SSA name to the source ident so loads
         // read the parameter directly instead of a zero-initialized integer.
+        let mut lap = phase_clock(self.func);
         self.alias_spill_allocas();
+        lap("spills");
         let mut stmts = Vec::new();
         // Locals first: `let mut <name>: <ty> = <zero>;`, skipping aliased
         // allocas (they are plain ident aliases, no storage needed).
@@ -111,12 +170,67 @@ impl<'a> FlowCx<'a> {
                         .iter()
                         .any(|op| matches!(op, crate::body::values::Operand::Ssa(_)))
             });
-            let ty = if matches!(local.ty, crate::ir::Ty::Array(..)) || dynamic_alloca {
+            // A fixed-size array alloca (the frame, a buffer), a vector slot
+            // or an integer wider than Rust's: storage the code addresses
+            // piece by piece. A 16-byte-aligned `[u128; K]` behind a
+            // `*mut u8` binding of the alloca's name, which GEPs offset.
+            if crate::body::expr::is_storage_local(&local.ty) && !dynamic_alloca {
+                // An over-aligned alloca (a frame realigned by `and rsp,
+                // -0x80`, whose `+ 0x70` the optimizer folded into `| 0x70`)
+                // grows by the slack, and its pointer moves up to the next
+                // multiple: `[u128; K]` alone is only 16-byte aligned.
+                let align = self
+                    .expr
+                    .values
+                    .lookup(&local.name)
+                    .and_then(|v| alloca_align(&v.text))
+                    .filter(|a| *a > 16 && a.is_power_of_two());
+                let slack = align.map_or(0, |a| (a - 16) / 16);
+                let words = ir_size(&local.ty).div_ceil(16).max(1) + slack;
+                let storage = format!("{ident}_storage");
+                let elt = self.expr.named_ty("u128");
+                let storage_ty = crate::types::scalar::array_ty(elt, words);
+                let zeroed = dummy_expr_kind(ast::ExprKind::Call(
+                    self.expr.path_expr(&["core", "mem", "zeroed"]),
+                    ThinVec::new(),
+                ));
+                let init = make_unsafe_block(zeroed);
+                stmts.push(self.let_mut(&storage, storage_ty, init));
+                let ptr_ty = self.expr.types.ty(&crate::ir::Ty::Ptr(0), &crate::ir::DiTy::None);
+                let base = |expr: &mut ExprCx<'_>| {
+                    let address = dummy_expr_kind(ast::ExprKind::AddrOf(
+                        ast::BorrowKind::Raw,
+                        ast::Mutability::Mut,
+                        expr.path_expr(&[&storage]),
+                    ));
+                    dummy_expr_kind(ast::ExprKind::Cast(address, Box::new(ptr_ty.clone())))
+                };
+                let mut init = base(&mut self.expr);
+                if let Some(a) = align {
+                    // `base.wrapping_add((base as usize).wrapping_neg() & (A - 1))`
+                    let usize_ty = self.expr.usize_ty();
+                    let addr = dummy_expr_kind(ast::ExprKind::Cast(
+                        base(&mut self.expr),
+                        Box::new(usize_ty),
+                    ));
+                    let neg = self.expr.method_call(addr, "wrapping_neg", Vec::new());
+                    let mask = self.expr.int_lit_pub(&(a - 1).to_string());
+                    let pad = dummy_expr_kind(ast::ExprKind::Binary(
+                        rustc_span::dummy_spanned(ast::BinOpKind::BitAnd),
+                        neg,
+                        mask,
+                    ));
+                    init = self.expr.method_call(init, "wrapping_add", vec![pad]);
+                }
+                stmts.push(self.let_mut(&ident, ptr_ty, init));
+                continue;
+            }
+            let ty = if dynamic_alloca {
                 self.expr.types.ty(&crate::ir::Ty::Ptr(0), &crate::ir::DiTy::None)
             } else {
                 self.expr.types.ty(&local.ty, &local.di_ty)
             };
-            let zero = if dynamic_alloca || matches!(local.ty, crate::ir::Ty::Array(..)) {
+            let zero = if dynamic_alloca {
                 self.zero_for_local(&crate::ir::Ty::Ptr(0))
             } else {
                 self.zero_for_local(&local.ty)
@@ -134,11 +248,28 @@ impl<'a> FlowCx<'a> {
             .flatten()
             .cloned()
             .collect();
+        // The dispatcher assigns phis on their incoming edges: each one needs
+        // a function-scope binding.
+        if self.func.blocks.len() > 1 {
+            for name in &ssa_names {
+                if self.expr.values.lookup(name).is_some_and(|v| v.opcode == "phi") {
+                    self.multi_use.insert(name.clone());
+                    self.expr.bound.insert(name.clone());
+                }
+            }
+        }
         for name in ssa_names {
             if !self.multi_use.contains(&name)
                 || self.expr.names.locals.contains_key(&name)
                 || self.expr.names.aliases.contains_key(&name)
             {
+                continue;
+            }
+            // EH pad tokens have no Rust value; the funclets that use them
+            // run only on unwind, which the generated code does not follow.
+            if self.expr.values.lookup(&name).is_some_and(|v| {
+                matches!(v.opcode.as_str(), "cleanuppad" | "catchpad" | "catchswitch" | "landingpad")
+            }) {
                 continue;
             }
             let ident = self.resolve_ssa(&name);
@@ -153,11 +284,10 @@ impl<'a> FlowCx<'a> {
             // Without this, `i32` results hoist as `u32` and later `as i32`
             // casts disagree with the declared type (leaf-locals E0308).
             let signed = self.value_signed(&name, &value_ty);
-            let scalar = matches!(value_opcode.as_str(), "call" | "invoke")
-                && (value_ty.is_ptr
-                    || value_ty.is_float
-                    || value_ty.is_bool
-                    || value_ty.int_bits.is_some());
+            let scalar = value_ty.is_ptr
+                || value_ty.is_float
+                || value_ty.is_bool
+                || value_ty.int_bits.is_some();
             let declaration = if scalar {
                 let ty = self.expr.scalar_ty_signed(&value_ty, signed);
                 let zero = self.zero_for_val_ty(&value_ty);
@@ -167,11 +297,15 @@ impl<'a> FlowCx<'a> {
             };
             stmts.push(declaration);
         }
-
+        lap("declarations");
         // Params that look like escaping allocas are already bindings; nothing
         // to emit for them.
         let n = self.func.blocks.len();
-        let mut i = 0;
+        if n > 1 {
+            self.emit_dispatch(&mut stmts);
+        }
+        lap("dispatch");
+        let mut i = if n > 1 { n } else { 0 };
         while i < n {
             if self.emitted.contains(&i) {
                 i += 1;
@@ -202,11 +336,13 @@ impl<'a> FlowCx<'a> {
             self.emit_plain_terminator(i, &mut stmts);
             i += 1;
         }
+        lap("blocks");
         // Missing return in a non-void function: close off with a zero return
         // so the output compiles (mirrors emit-rust's `unreachable!` tail,
         // but compiling without extra runtime traps).
         if !is_void_ret(&self.func.ret) && !self.tail_diverges(&stmts) {
             let zero = self.zero_for_local(&self.func.ret.clone());
+            let zero = self.expr.cast_infer(zero);
             stmts.push(dummy_stmt(ast::StmtKind::Semi(dummy_expr_kind(
                 ast::ExprKind::Ret(Some(zero)),
             ))));
@@ -217,6 +353,225 @@ impl<'a> FlowCx<'a> {
             rules: ast::BlockCheckMode::Default,
             span: DUMMY_SP,
         }
+    }
+
+    // -- block dispatcher -------------------------------------------------------
+
+    /// Lower every multi-block function as `loop { match rv_block { .. } }`:
+    /// one arm per block reachable along normal edges, each ending in an
+    /// assignment of the next block (phis copied on the edge), a `return`,
+    /// or an abort. Exact for any control flow graph, irreducible included.
+    fn emit_dispatch(&mut self, stmts: &mut Vec<ast::Stmt>) {
+        let n = self.func.blocks.len();
+        let index: FxHashMap<String, usize> =
+            self.func.blocks.iter().enumerate().map(|(i, b)| (b.name.clone(), i)).collect();
+        let edges: Vec<Vec<usize>> = (0..n).map(|bi| self.normal_successors(bi, &index)).collect();
+        let mut reachable = vec![false; n];
+        let mut work = vec![0usize];
+        while let Some(bi) = work.pop() {
+            if bi >= n || std::mem::replace(&mut reachable[bi], true) {
+                continue;
+            }
+            work.extend(edges[bi].iter().copied());
+        }
+        let state_ty = self.expr.named_ty("u32");
+        let start = self.block_lit(0);
+        stmts.push(self.let_mut(DISPATCH_STATE, state_ty, start));
+        let mut arms: Vec<ast::Arm> = Vec::new();
+        self.expr.dispatch = true;
+        let mut lap = phase_clock(self.func);
+        let (mut in_bodies, mut in_terms) = (0f64, 0f64);
+        for bi in 0..n {
+            if !reachable[bi] {
+                continue;
+            }
+            // Phis take their value on the edge into the block.
+            for name in self.expr.values.per_block.get(bi).cloned().unwrap_or_default() {
+                if self.expr.values.lookup(&name).is_some_and(|v| v.opcode == "phi") {
+                    self.expr.defined.insert(name);
+                }
+            }
+            let clock = std::time::Instant::now();
+            let mut body = Vec::new();
+            self.emit_block_body(bi, &mut body, None);
+            self.emitted.insert(bi);
+            in_bodies += clock.elapsed().as_secs_f64();
+            let clock = std::time::Instant::now();
+            self.emit_dispatch_terminator(bi, &index, &mut body);
+            in_terms += clock.elapsed().as_secs_f64();
+            let size = self.func.blocks[bi].insns.len();
+            if size > 1000 || bi % 2000 == 1999 {
+                lap(&format!("dispatch block {bi} ({size} insns; bodies {in_bodies:.1}s, terminators {in_terms:.1}s)"));
+            }
+            let pat = Box::new(ast::Pat {
+                id: DUMMY_NODE_ID,
+                kind: ast::PatKind::Expr(self.block_lit(bi)),
+                span: DUMMY_SP,
+            });
+            let body = dummy_expr_kind(ast::ExprKind::Block(dummy_block(body), None));
+            arms.push(self.arm_with(pat, body));
+        }
+        arms.push(self.unreachable_arm());
+        let state = self.expr.path_expr(&[DISPATCH_STATE]);
+        let dispatch = dummy_expr_kind(ast::ExprKind::Match(
+            state,
+            arms.into_iter().collect(),
+            ast::MatchKind::Prefix,
+        ));
+        let body = dummy_block(vec![dummy_stmt(ast::StmtKind::Expr(dispatch))]);
+        stmts.push(dummy_stmt(ast::StmtKind::Expr(dummy_expr_kind(ast::ExprKind::Loop(
+            body, None, DUMMY_SP,
+        )))));
+    }
+
+    fn block_lit(&mut self, bi: usize) -> Box<ast::Expr> {
+        self.int_pat_expr(&bi.to_string())
+    }
+
+    /// Successors along normal control flow: `br`, `switch`, an `invoke`'s
+    /// normal destination, a `catchret` continuation, or the fallthrough.
+    fn normal_successors(&self, bi: usize, index: &FxHashMap<String, usize>) -> Vec<usize> {
+        let Some(block) = self.func.blocks.get(bi) else { return Vec::new() };
+        let Some(last) = block.insns.last() else { return Vec::new() };
+        let labels = |text: &str| -> Vec<usize> {
+            text.split("label ")
+                .skip(1)
+                .filter_map(|rest| {
+                    let name = rest
+                        .trim_start_matches('%')
+                        .split(|c: char| c == ',' || c == ']' || c.is_whitespace())
+                        .next()?;
+                    index.get(name.trim_matches('"')).copied()
+                })
+                .collect()
+        };
+        match last.opcode.as_str() {
+            "br" | "switch" => labels(&last.text),
+            "invoke" => last
+                .text
+                .split(" unwind ")
+                .next()
+                .map(|normal| labels(normal))
+                .unwrap_or_default(),
+            "catchret" => labels(&last.text),
+            "ret" | "unreachable" | "resume" | "cleanupret" | "catchswitch" => Vec::new(),
+            _ if bi + 1 < self.func.blocks.len() => vec![bi + 1],
+            _ => Vec::new(),
+        }
+    }
+
+    /// `<phi copies for dst>; rv_block = dst;` for the edge `from -> dst`.
+    fn dispatch_edge(&mut self, from: usize, dst: usize, out: &mut Vec<ast::Stmt>) {
+        let from_name = self.func.blocks[from].name.clone();
+        let mut copies: Vec<(String, Box<ast::Expr>)> = Vec::new();
+        for name in self.expr.values.per_block.get(dst).cloned().unwrap_or_default() {
+            let Some(phi) = self.expr.values.lookup(&name).cloned() else { continue };
+            if phi.opcode != "phi" {
+                continue;
+            }
+            let incoming = phi
+                .flags
+                .iter()
+                .filter_map(|f| f.strip_prefix("from:"))
+                .position(|b| b == from_name);
+            let Some(k) = incoming else { continue };
+            let value = self.expr.operand(&phi.operands[k].clone(), &phi.ty);
+            let ident = self.resolve_ssa(&name);
+            copies.push((ident, self.expr.cast_infer(value)));
+        }
+        // Parallel copy: every incoming value is read before any phi changes.
+        let temps: Vec<String> =
+            (0..copies.len()).map(|k| format!("rv_phi_{k}")).collect();
+        let mut assigns = Vec::new();
+        for ((ident, value), temp) in copies.into_iter().zip(&temps) {
+            out.push(self.let_bind(temp, value));
+            let read = self.expr.path_expr(&[temp]);
+            assigns.push(self.assign(&ident, read));
+        }
+        out.extend(assigns);
+        let next = self.block_lit(dst);
+        out.push(self.assign(DISPATCH_STATE, next));
+    }
+
+    fn emit_dispatch_terminator(
+        &mut self,
+        bi: usize,
+        index: &FxHashMap<String, usize>,
+        out: &mut Vec<ast::Stmt>,
+    ) {
+        let succs = self.normal_successors(bi, index);
+        let term = self.term(bi).cloned();
+        let opcode = self.func.blocks[bi].insns.last().map(|i| i.opcode.clone()).unwrap_or_default();
+        match opcode.as_str() {
+            "ret" => {
+                let value = term
+                    .as_ref()
+                    .and_then(|t| t.ret.clone().map(|r| (r, t.ret_ty.clone())))
+                    .map(|(r, ty)| self.ret_expr(&r, &ty));
+                out.push(semi(dummy_expr_kind(ast::ExprKind::Ret(value))));
+            }
+            "br" if succs.len() == 2 => {
+                let Some(t) = term else { return self.dispatch_abort(out) };
+                let Some(cond) = t.cond.clone() else { return self.dispatch_abort(out) };
+                let cond = self.expr.operand(&cond, &t.cond_ty);
+                let mut then = Vec::new();
+                self.dispatch_edge(bi, succs[0], &mut then);
+                let mut els = Vec::new();
+                self.dispatch_edge(bi, succs[1], &mut els);
+                let els = dummy_expr_kind(ast::ExprKind::Block(dummy_block(els), None));
+                out.push(dummy_stmt(ast::StmtKind::Expr(dummy_expr_kind(ast::ExprKind::If(
+                    cond,
+                    dummy_block(then),
+                    Some(els),
+                )))));
+            }
+            "switch" => {
+                let Some(t) = term else { return self.dispatch_abort(out) };
+                let Some(cond) = t.cond.clone() else { return self.dispatch_abort(out) };
+                let Some(&default) = succs.first() else { return self.dispatch_abort(out) };
+                let value = self.expr.operand(&cond, &t.cond_ty);
+                let selector = "rv_switch";
+                out.push(self.let_bind(selector, value));
+                // `if v == c1 { .. } else if .. else { default }`.
+                let cases = switch_cases(&t.text, index);
+                let mut chain: Option<Box<ast::Expr>> = None;
+                let mut tail = Vec::new();
+                self.dispatch_edge(bi, default, &mut tail);
+                let mut else_expr = dummy_expr_kind(ast::ExprKind::Block(dummy_block(tail), None));
+                for (case, dst) in cases.into_iter().rev() {
+                    let lit = self.expr.operand(
+                        &crate::body::values::Operand::Int(case),
+                        &t.cond_ty,
+                    );
+                    let read = self.expr.path_expr(&[selector]);
+                    let test = dummy_expr_kind(ast::ExprKind::Binary(
+                        rustc_span::dummy_spanned(ast::BinOpKind::Eq),
+                        read,
+                        lit,
+                    ));
+                    let mut arm = Vec::new();
+                    self.dispatch_edge(bi, dst, &mut arm);
+                    let expr =
+                        dummy_expr_kind(ast::ExprKind::If(test, dummy_block(arm), Some(else_expr)));
+                    else_expr = expr.clone();
+                    chain = Some(expr);
+                }
+                let chain = chain.unwrap_or(else_expr);
+                out.push(dummy_stmt(ast::StmtKind::Expr(chain)));
+            }
+            "br" | "invoke" | "catchret" if succs.len() == 1 => {
+                self.dispatch_edge(bi, succs[0], out);
+            }
+            "unreachable" | "resume" | "cleanupret" | "catchswitch" | "br" | "invoke"
+            | "catchret" => self.dispatch_abort(out),
+            _ if succs.len() == 1 => self.dispatch_edge(bi, succs[0], out),
+            _ => self.dispatch_abort(out),
+        }
+    }
+
+    fn dispatch_abort(&mut self, out: &mut Vec<ast::Stmt>) {
+        let abort = self.expr.path_expr(&["std", "process", "abort"]);
+        out.push(semi(dummy_expr_kind(ast::ExprKind::Call(abort, ThinVec::new()))));
     }
 
     // -- regions ------------------------------------------------------------
@@ -573,13 +928,6 @@ impl<'a> FlowCx<'a> {
                 "store" if self.store_targets_alias(&v) => {
                     self.expr.defined.insert(name.clone());
                 }
-                // Stores through frame GEPs (`store %x, %fpN`) address the
-                // recovered `frame` bytes, which have no Rust binding: the
-                // stored value is already bound as its own `let`, so elide
-                // the store instead of referencing unbound idents.
-                "store" if self.store_targets_frame_gep(&v) => {
-                    self.expr.defined.insert(name.clone());
-                }
                 // Frame-pointer copies (`%N = load %v_frame`) have no
                 // binding: GEPs read `frame` directly, so mark defined
                 // without emitting a `let`.
@@ -602,8 +950,14 @@ impl<'a> FlowCx<'a> {
                     let e = self.expr.value_expr(&v);
                     let e = self.expr.wrap_unsafe_expr(e, &v);
                     // Cross-block values are declared at function scope and
-                    // assigned at their definition site.
+                    // assigned at their definition site. The declaration
+                    // fixed a scalar's type; `as _` converts a value whose
+                    // expression came out with the other signedness.
                     let stmt = if self.multi_use.contains(name) {
+                        let scalar = (v.ty.int_bits.is_some() && !v.ty.is_bool)
+                            || v.ty.is_ptr
+                            || v.ty.is_float;
+                        let e = if scalar { self.expr.cast_infer(e) } else { e };
                         self.assign(&ident, e)
                     } else {
                         self.let_bind(&ident, e)
@@ -703,72 +1057,15 @@ impl<'a> FlowCx<'a> {
         ret_ty: &crate::body::values::ValTy,
     ) -> Box<ast::Expr> {
         let e = self.expr.operand(&op.clone(), ret_ty);
-        // Only scalar integers need the cast (bool/float/ptr/void flow bare).
-        if ret_ty.int_bits.is_none() || ret_ty.is_bool {
-            return e;
-        }
-        let di_ret = match &self.func.di_sig {
-            crate::ir::DiTy::Subroutine { types } => types.first().cloned().unwrap_or(crate::ir::DiTy::None),
-            _ => crate::ir::DiTy::None,
-        };
-        let target = self.expr.types.ty(&self.func.ret, &di_ret);
-        // Same type needs no cast: compare the target's integer name against
-        // the current unsigned rendering (structural, no pretty-printing).
-        let cur_name = match ret_ty.int_bits.map(crate::body::expr::snap_bits) {
-            Some(1) => "bool",
-            Some(8) => "u8",
-            Some(16) => "u16",
-            Some(32) => "u32",
-            Some(64) => "u64",
-            Some(128) => "u128",
-            _ => "u64",
-        };
-        if ty_int_name(&target).is_some_and(|t| t == cur_name) {
-            return e;
-        }
-        // Cast only to plain integer targets; anything else flows bare.
-        if ty_int_name(&target).is_some() {
-            return Box::new(ast::Expr {
-                id: rustc_ast::ast::DUMMY_NODE_ID,
-                kind: ast::ExprKind::Cast(e, Box::new(target)),
-                span: rustc_span::DUMMY_SP,
-                attrs: ast::AttrVec::new(),
-                tokens: None,
-            });
+        // Scalar integers and pointers convert to whatever the printed
+        // signature returns (`as _` takes the target from the function):
+        // the DI type and the IR type can disagree on signedness, width
+        // naming or pointee, and a float return may be printed as an
+        // integer. bool/aggregate flow bare.
+        if (ret_ty.int_bits.is_some() && !ret_ty.is_bool) || ret_ty.is_ptr || ret_ty.is_float {
+            return self.expr.cast_infer(e);
         }
         e
-    }
-    /// True when a store writes through a frame GEP (`%fpN`): the frame has
-    /// no Rust binding, so the store is unrepresentable; the value operand
-    /// is already bound as its own `let`.
-    fn store_targets_frame_gep(&self, v: &crate::body::values::Value) -> bool {
-        if v.operands.len() < 2 {
-            return false;
-        }
-        match &v.operands[1] {
-            crate::body::values::Operand::Ssa(dst) => {
-                // `%fpN` GEP results, their `ptrtoint`/`inttoptr` aliases
-                // (`%8`, `%9`, `%d`), and anything the name table already
-                // mapped to a `v_fp` ident for them.
-                if dst.starts_with("fp") {
-                    return true;
-                }
-                if let Some(s) = self.expr.names.ssa.get(dst) {
-                    if s.starts_with("v_fp") {
-                        return true;
-                    }
-                }
-                // `inttoptr` aliases of address math (the else-arm
-                // `%8 = inttoptr %d` shape): unrepresentable addresses.
-                if let Some(def) = self.expr.values.lookup(dst) {
-                    if def.opcode == "inttoptr" {
-                        return true;
-                    }
-                }
-                false
-            }
-            _ => false,
-        }
     }
     /// True when a store writes to an aliased-away alloca (elide it).
     fn store_targets_alias(&self, v: &crate::body::values::Value) -> bool {
@@ -795,9 +1092,26 @@ impl<'a> FlowCx<'a> {
     /// elided (loads then read the source ident directly).
     fn alias_spill_allocas(&mut self) {
         use crate::body::values::Operand;
+        let locals: FxHashSet<&str> = self.func.locals.iter().map(|l| l.name.as_str()).collect();
+        // Every instruction mentioning each local, from one scan of the
+        // text: per alloca, a scan of the whole body was quadratic (backupD's
+        // 190k-instruction functions).
+        let mut mentions: FxHashMap<&str, Vec<(usize, usize)>> = FxHashMap::default();
+        for (bi, block) in self.func.blocks.iter().enumerate() {
+            for (ii, insn) in block.insns.iter().enumerate() {
+                for name in local_mentions(&insn.text) {
+                    if let Some(&local) = locals.get(name) {
+                        let at = mentions.entry(local).or_default();
+                        if at.last() != Some(&(bi, ii)) {
+                            at.push((bi, ii));
+                        }
+                    }
+                }
+            }
+        }
         // Collect (alloca-name, src-operand) from single stores.
         let mut stores: Vec<(String, Operand)> = Vec::new();
-        let mut store_count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut store_count: FxHashMap<String, usize> = FxHashMap::default();
         for block in &self.func.blocks {
             for insn in &block.insns {
                 if insn.opcode != "store" || insn.text.contains("volatile") {
@@ -809,64 +1123,58 @@ impl<'a> FlowCx<'a> {
                 }
                 if let Operand::Ssa(dst) = &v.operands[1] {
                     // Only allocas (locals), not arbitrary pointers.
-                    if self.func.locals.iter().any(|l| &l.name == dst) {
+                    if locals.contains(dst.as_str()) {
                         *store_count.entry(dst.clone()).or_default() += 1;
                         stores.push((dst.clone(), v.operands[0].clone()));
                     }
                 }
             }
         }
-        for (dst, src) in stores {
-            if store_count.get(&dst).copied().unwrap_or(0) != 1 {
-                continue;
-            }
-            // All uses of the alloca must be loads (no GEP/store/call use).
-            if !self.alloca_uses_are_loads(&dst) {
-                continue;
-            }
+        let aliased: Vec<(String, Operand)> = stores
+            .into_iter()
+            .filter(|(dst, _)| {
+                store_count.get(dst).copied().unwrap_or(0) == 1
+                    // All uses of the alloca must be loads (no GEP/store/call use).
+                    && self.alloca_uses_are_loads(dst, mentions.get(dst.as_str()).map_or(&[], |v| v))
+            })
+            .collect();
+        for (dst, src) in aliased {
             self.expr.names.alias(&dst, &src, &self.expr.values);
         }
     }
 
-    /// True when every mention of `%name` outside its store is a `load`
-    /// pointer operand (or a dbg record, which carries no codegen).
-    fn alloca_uses_are_loads(&self, name: &str) -> bool {
-        for block in &self.func.blocks {
-            for insn in &block.insns {
-                if !insn.text.contains(&format!("%{name}")) {
-                    continue;
-                }
-                match insn.opcode.as_str() {
-                    "store" => {
-                        // The single initializing store is fine; any other
-                        // store through this pointer blocks aliasing.
-                        let v = crate::body::values::parse_value_for_stmt(insn);
-                        let is_init = v.operands.len() >= 2
-                            && matches!(&v.operands[1], crate::body::values::Operand::Ssa(n) if n == name);
-                        if !is_init {
-                            return false;
-                        }
+    /// True when every mention of `%name` outside its store (`at`: the
+    /// instructions that mention it) is a `load` pointer operand (or a dbg
+    /// record, which carries no codegen).
+    fn alloca_uses_are_loads(&self, name: &str, at: &[(usize, usize)]) -> bool {
+        for &(bi, ii) in at {
+            let insn = &self.func.blocks[bi].insns[ii];
+            match insn.opcode.as_str() {
+                "store" => {
+                    // The single initializing store is fine; any other
+                    // store through this pointer blocks aliasing.
+                    let v = crate::body::values::parse_value_for_stmt(insn);
+                    let is_init = v.operands.len() >= 2
+                        && matches!(&v.operands[1], crate::body::values::Operand::Ssa(n) if n == name);
+                    if !is_init {
+                        return false;
                     }
-                    "load" | "dbg.declare" | "dbg.value" | "alloca" => {}
-                    _ => {
-                        // GEP, call, or other use: keep the alloca real.
-                        // (GEP results feed loads the alias cannot express
-                        // without struct knowledge.)
-                        if insn.opcode == "getelementptr" {
-                            return false;
-                        }
-                        // Unknown use: be conservative unless it is the
-                        // defining alloca itself.
-                        if insn.opcode != "alloca" {
-                            // Scan operands: only the pointer side matters.
-                            let v = crate::body::values::parse_value_for_stmt(insn);
-                            let mentions = v.operands.iter().any(|o| {
-                                matches!(o, crate::body::values::Operand::Ssa(n) if n == name)
-                            });
-                            if mentions {
-                                return false;
-                            }
-                        }
+                }
+                "load" | "dbg.declare" | "dbg.value" | "alloca" => {}
+                _ => {
+                    // GEP, call, or other use: keep the alloca real.
+                    // (GEP results feed loads the alias cannot express
+                    // without struct knowledge.)
+                    if insn.opcode == "getelementptr" {
+                        return false;
+                    }
+                    // Unknown use: only the pointer side matters.
+                    let v = crate::body::values::parse_value_for_stmt(insn);
+                    let mentions = v.operands.iter().any(|o| {
+                        matches!(o, crate::body::values::Operand::Ssa(n) if n == name)
+                    });
+                    if mentions {
+                        return false;
                     }
                 }
             }
@@ -887,6 +1195,11 @@ impl<'a> FlowCx<'a> {
             return None;
         }
         let v = self.expr.values.lookup(name)?.clone();
+        // No slot to find: the walk below would visit every reachable value
+        // and end at the default (lifted code carries no DI types).
+        if !self.di_slots {
+            return Some(true);
+        }
         // Walk SSA operands to a named slot (param index, IR name, alloca).
         let mut stack: Vec<String> = v
             .operands
@@ -999,13 +1312,30 @@ impl<'a> FlowCx<'a> {
         })))
     }
 
+    /// `let mut x = unsafe { core::mem::zeroed() };`: a hoisted binding the
+    /// structured flow assigns on some paths only. Every recovered value is a
+    /// scalar, pointer or plain aggregate, for which all-zero is valid; the
+    /// type comes from the assignments.
     fn let_mut_decl(&mut self, name: &str) -> ast::Stmt {
+        let zeroed = dummy_expr_kind(ast::ExprKind::Call(
+            self.expr.path_expr(&["core", "mem", "zeroed"]),
+            ThinVec::new(),
+        ));
+        let init = dummy_expr_kind(ast::ExprKind::Block(
+            Box::new(ast::Block {
+                stmts: [dummy_stmt(ast::StmtKind::Expr(zeroed))].into_iter().collect(),
+                id: DUMMY_NODE_ID,
+                rules: ast::BlockCheckMode::Unsafe(ast::UserProvided),
+                span: DUMMY_SP,
+            }),
+            None,
+        ));
         dummy_stmt(ast::StmtKind::Let(Box::new(ast::Local {
             id: DUMMY_NODE_ID,
             super_: None,
             pat: self.ident_pat_mut(name),
             ty: None,
-            kind: ast::LocalKind::Decl,
+            kind: ast::LocalKind::Init(init),
             span: DUMMY_SP,
             colon_sp: None,
             attrs: ast::AttrVec::new(),
@@ -1771,4 +2101,53 @@ fn body_needs_label(stmts: &[ast::Stmt]) -> bool {
     let mut v = V(false);
     stmts.iter().for_each(|s| v.stmt(s));
     v.0
+}
+
+/// Allocation size in bytes of an IR type (x86-64, structs unpadded).
+fn ir_size(ty: &crate::ir::Ty) -> u64 {
+    use crate::ir::Ty;
+    match ty {
+        Ty::Int(bits) => u64::from(*bits).div_ceil(8),
+        Ty::Half | Ty::BFloat => 2,
+        Ty::Float => 4,
+        Ty::Double | Ty::Ptr(_) => 8,
+        Ty::X86Fp80 | Ty::Fp128 => 16,
+        Ty::Array(n, elt) => n * ir_size(elt),
+        Ty::Vector(n, elt) => u64::from(*n) * ir_size(elt),
+        Ty::Struct(_, fields) => fields.iter().map(ir_size).sum(),
+        _ => 8,
+    }
+}
+
+/// `unsafe { <e> }`.
+fn make_unsafe_block(e: Box<ast::Expr>) -> Box<ast::Expr> {
+    super::expr::make_unsafe(dummy_expr_kind(ast::ExprKind::Block(
+        dummy_block(vec![dummy_stmt(ast::StmtKind::Expr(e))]),
+        None,
+    )))
+}
+
+/// The dispatcher's current-block variable.
+const DISPATCH_STATE: &str = "rv_block";
+
+/// `(value, destination)` pairs of a printed `switch`.
+fn switch_cases(text: &str, index: &FxHashMap<String, usize>) -> Vec<(String, usize)> {
+    let Some(open) = text.find('[') else { return Vec::new() };
+    let close = text.rfind(']').unwrap_or(text.len());
+    let tokens: Vec<&str> = text[open + 1..close]
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .collect();
+    // `<ty> <value> label %<dst>` per case.
+    let mut out = Vec::new();
+    for window in tokens.windows(4) {
+        if window[2] != "label" {
+            continue;
+        }
+        let dst = window[3].trim_start_matches('%').trim_matches('"');
+        if let Some(&idx) = index.get(dst) {
+            out.push((window[1].to_string(), idx));
+        }
+    }
+    out
 }
