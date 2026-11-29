@@ -17,6 +17,7 @@
 
 pub mod body;
 pub mod driver;
+pub mod image;
 pub mod ir;
 pub mod llvm;
 mod lower;

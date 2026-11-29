@@ -128,9 +128,20 @@ pub struct Global {
     pub ty: Ty,
     pub is_const: bool,
     pub is_decl: bool,
+    /// A thread-local global: each thread sees its own copy.
+    pub thread_local: bool,
     /// Printed form of the initializer (`foo(i32 42, [3 x i8] c"...")`), empty
     /// when the global is a declaration.
     pub init: String,
+}
+
+/// One nonzero word of an i64 array global (the image blob).
+#[derive(Debug, Clone)]
+pub enum Word {
+    /// A plain value.
+    Int(u64),
+    /// The address of a symbol plus a byte offset; filled in at startup.
+    Addr(String, i64),
 }
 
 #[derive(Debug, Default)]
@@ -139,6 +150,10 @@ pub struct Module {
     pub lang: String,
     pub globals: Vec<Global>,
     pub funcs: Vec<Func>,
+    /// Nonzero words of each i64 array global, by global name.
+    pub words: BTreeMap<String, Vec<(u64, Word)>>,
+    /// Alias name -> (symbol, byte offset).
+    pub aliases: BTreeMap<String, (String, i64)>,
 }
 
 // --- dump parsing ---------------------------------------------------------
@@ -405,6 +420,7 @@ pub fn parse_dump(dump: &[u8]) -> Result<Module, String> {
                     is_const: at(3) == "const",
                     is_decl: at(4) == "extern",
                     init: unesc(at(5)),
+                    thread_local: at(6) == "tls",
                 });
             }
             "fn" => {
@@ -475,6 +491,24 @@ pub fn parse_dump(dump: &[u8]) -> Result<Module, String> {
                     unesc(at(3)),
                     parse_dity(at(4)).map_err(|e| err(&e))?,
                 ));
+            }
+            "word" => {
+                let index: u64 = at(2).parse().map_err(|_| err("bad word index"))?;
+                let word = match at(3) {
+                    "i" => Word::Int(at(4).parse().map_err(|_| err("bad word value"))?),
+                    "p" => Word::Addr(
+                        unesc(at(4)),
+                        at(5).parse().map_err(|_| err("bad word offset"))?,
+                    ),
+                    other => return Err(err(&format!("unknown word kind {other:?}"))),
+                };
+                module.words.entry(unesc(at(1))).or_default().push((index, word));
+            }
+            "alias" => {
+                module.aliases.insert(
+                    unesc(at(1)),
+                    (unesc(at(2)), at(3).parse().map_err(|_| err("bad alias offset"))?),
+                );
             }
             "end" => {}
             other => return Err(err(&format!("unknown record {other:?}"))),
