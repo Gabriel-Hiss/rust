@@ -9,12 +9,13 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::sync::Arc;
 
 use crate::ir::{Module, Word};
 use crate::lower::sanitize_ident;
 
 /// What an IR symbol name means in the emitted crate.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Symbols {
     /// Alias -> (blob global, byte offset).
     aliases: BTreeMap<String, (String, i64)>,
@@ -32,13 +33,27 @@ struct Symbols {
 }
 
 thread_local! {
-    static SYMBOLS: RefCell<Symbols> = RefCell::new(Symbols::default());
+    static SYMBOLS: RefCell<Arc<Symbols>> = RefCell::new(Arc::default());
+}
+
+/// The calling thread's symbol table, shared read-only with emission
+/// workers once the preamble recorded everything.
+#[derive(Clone)]
+pub(crate) struct SymbolTable(Arc<Symbols>);
+
+pub(crate) fn symbol_table() -> SymbolTable {
+    SYMBOLS.with(|cell| SymbolTable(Arc::clone(&cell.borrow())))
+}
+
+/// Makes `table` the calling thread's symbol table.
+pub(crate) fn use_symbol_table(table: SymbolTable) {
+    SYMBOLS.with(|cell| *cell.borrow_mut() = table.0);
 }
 
 /// Record which parameters of `ident` print as `bool`.
 pub(crate) fn set_bool_params(ident: &str, bools: Vec<bool>) {
     SYMBOLS.with(|cell| {
-        cell.borrow_mut().bool_params.insert(ident.to_string(), bools);
+        Arc::make_mut(&mut cell.borrow_mut()).bool_params.insert(ident.to_string(), bools);
     });
 }
 
@@ -52,7 +67,9 @@ pub(crate) fn param_is_bool(ident: &str, k: usize) -> bool {
 /// Record the shape of the function printed as `ident`.
 pub(crate) fn set_shape(ident: &str, floats: Vec<bool>, ret: Option<bool>, is_decl: bool) {
     SYMBOLS.with(|cell| {
-        cell.borrow_mut().shapes.insert(ident.to_string(), (floats, ret, is_decl));
+        Arc::make_mut(&mut cell.borrow_mut())
+            .shapes
+            .insert(ident.to_string(), (floats, ret, is_decl));
     });
 }
 
@@ -100,7 +117,7 @@ pub(crate) fn set_module(module: &Module) {
     for f in &module.funcs {
         s.functions.insert(f.name.clone(), function_ident(&f.name, f.di_name.as_deref()));
     }
-    SYMBOLS.with(|cell| *cell.borrow_mut() = s);
+    SYMBOLS.with(|cell| *cell.borrow_mut() = Arc::new(s));
 }
 
 /// How the address of IR symbol `name` is spelled.

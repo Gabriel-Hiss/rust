@@ -138,13 +138,10 @@ fn fn_sig(func: &Func, types: &mut dyn TypeBuilder, di: &FuncDiSig<'_>) -> ast::
     }
 }
 
-/// Lower a module to an `ast::Crate`.
-pub(crate) fn lower_module(
-    module: &Module,
-    types: &mut impl TypeBuilder,
-    bodies: &mut impl BodyBuilder,
-) -> ast::Crate {
-    let mut items: Vec<ast::Item> = types.preamble_items(module);
+/// The crate's leading items (composites, statics, imports), after
+/// recording what every function's calls need to know about it.
+pub(crate) fn lower_preamble(module: &Module, types: &mut impl TypeBuilder) -> Vec<ast::Item> {
+    let items: Vec<ast::Item> = types.preamble_items(module);
     // Which parameters print as `bool`: a call site passes an integer there
     // with `!= 0`, since no integer `as` reaches `bool`. The printed type
     // follows debug info as well as the IR type, so it is read off the
@@ -181,34 +178,31 @@ pub(crate) fn lower_module(
             }
         }
     }
-    for f in &module.funcs {
-        // Segment-base reads are inline asm helpers, the x86 instruction
-        // helpers wrap `core::arch` intrinsics, and the C memory routines
-        // Rust's own runtime declares are Rust shims; the image items define
-        // all three.
-        if f.is_decl
-            && (f.name.starts_with("revenant.segbase.")
-                || f.name.starts_with("revenant.x86.")
-                || crate::image::is_runtime_memory_routine(&f.name))
-        {
-            continue;
-        }
-        // The panic runtime's entry is the host std's (see image.rs).
-        if !f.is_decl && crate::image::is_panic_entry(f) {
-            continue;
-        }
-        items.push(lower_func(f, types, bodies));
-    }
-    ast::Crate {
-        attrs: AttrVec::new(),
-        items: items.into_iter().map(Box::new).collect(),
-        spans: ast::ModSpans::default(),
-        id: ast::CRATE_NODE_ID,
-        is_placeholder: false,
-    }
+    items
 }
 
-fn lower_func(f: &Func, types: &mut impl TypeBuilder, bodies: &mut impl BodyBuilder) -> ast::Item {
+/// Whether `f` is an item of the crate: segment-base reads are inline asm
+/// helpers, the x86 instruction helpers wrap `core::arch` intrinsics, and
+/// the C memory routines Rust's own runtime declares are Rust shims; the
+/// image items define all three. The panic runtime's entry is the host
+/// std's (see image.rs).
+pub(crate) fn is_emitted(f: &Func) -> bool {
+    if f.is_decl
+        && (f.name.starts_with("revenant.segbase.")
+            || f.name.starts_with("revenant.x86.")
+            || crate::image::is_runtime_memory_routine(&f.name))
+    {
+        return false;
+    }
+    f.is_decl || !crate::image::is_panic_entry(f)
+}
+
+/// One function's item: a `pub fn`, or an `extern "C"` block declaring it.
+pub(crate) fn lower_func(
+    f: &Func,
+    types: &mut impl TypeBuilder,
+    bodies: &mut impl BodyBuilder,
+) -> ast::Item {
     let di = di_sig(f);
     let name = f.di_name.as_deref().unwrap_or(&f.name);
     let sig = fn_sig(f, types, &di);
