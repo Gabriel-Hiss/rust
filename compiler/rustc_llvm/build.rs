@@ -323,6 +323,20 @@ fn main() {
         .cpp_link_stdlib(None) // we handle this below
         .compile("llvm-wrapper");
 
+    // Windows: rpmalloc (LLVM's copy) serves the compiler's Rust allocations
+    // through the global allocator in rustc_driver_impl; the process heap
+    // costs a third of the time when every core allocates.
+    if target.contains("windows") {
+        rerun_if_changed_anything_in_dir(Path::new("rpmalloc"));
+        cc::Build::new()
+            .file("rpmalloc/rpmalloc.c")
+            .define("ENABLE_PRELOAD", "0")
+            .define("ENABLE_OVERRIDE", "0")
+            .opt_level(2)
+            .warnings(false)
+            .compile("rv-rpmalloc");
+    }
+
     let (llvm_kind, llvm_link_arg) = detect_llvm_link();
 
     // Link in all LLVM libraries, if we're using the "wrong" llvm-config then
