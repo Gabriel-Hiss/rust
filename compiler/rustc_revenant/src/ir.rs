@@ -120,6 +120,9 @@ pub struct Func {
     pub params: Vec<Param>,
     pub blocks: Vec<Block>,
     pub locals: Vec<Local>,
+    /// A shard dump's place of the function in the whole module's function
+    /// list, compared lexicographically; empty in a whole-module dump.
+    pub order: Vec<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +136,9 @@ pub struct Global {
     /// Printed form of the initializer (`foo(i32 42, [3 x i8] c"...")`), empty
     /// when the global is a declaration.
     pub init: String,
+    /// A shard dump's place of the global in the whole module's global
+    /// list, compared lexicographically; empty in a whole-module dump.
+    pub order: Vec<u64>,
 }
 
 /// One nonzero word of an i64 array global (the image blob).
@@ -397,12 +403,78 @@ fn parse_region(s: &str) -> Option<Region> {
     Some(Region { kind: kind.to_string(), indices })
 }
 
+/// A dot-separated list of hex numbers; empty when absent.
+fn parse_order(s: &str) -> Result<Vec<u64>, String> {
+    s.split('.')
+        .filter(|k| !k.is_empty())
+        .map(|k| u64::from_str_radix(k, 16).map_err(|_| format!("bad order {s:?}")))
+        .collect()
+}
+
 /// Parse the byte dump into a [`Module`].
+///
+/// Every record of a function follows its `fn` line, so the text after the
+/// first `fn` splits at `fn` lines into runs that parse on their own; the
+/// runs parse in parallel and their functions join in dump order.
 pub fn parse_dump(dump: &[u8]) -> Result<Module, String> {
     let text = std::str::from_utf8(dump).map_err(|e| e.to_string())?;
+    let first_fn = if text.starts_with("fn\x1f") {
+        Some(0)
+    } else {
+        text.find("\nfn\x1f").map(|i| i + 1)
+    };
+    let (head, body) = text.split_at(first_fn.unwrap_or(text.len()));
     let mut module = Module::default();
+    parse_records(head, &mut module, 0)?;
+    let fn_starts: Vec<usize> = std::iter::once(0)
+        .chain(body.match_indices("\nfn\x1f").map(|(i, _)| i + 1))
+        .take_while(|_| !body.is_empty())
+        .collect();
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let target = body.len() / workers + 1;
+    // Runs as (first function index, text), cut at the first `fn` line past
+    // each multiple of `target` bytes.
+    let mut runs: Vec<(usize, &str)> = Vec::new();
+    let mut start = 0usize;
+    for (k, &at) in fn_starts.iter().enumerate() {
+        if at > 0 && at - fn_starts[start] >= target {
+            runs.push((start, &body[fn_starts[start]..at]));
+            start = k;
+        }
+    }
+    if !fn_starts.is_empty() {
+        runs.push((start, &body[fn_starts[start]..]));
+    }
+    let parsed: Vec<Result<Module, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = runs
+            .iter()
+            .map(|&(base, run)| {
+                scope.spawn(move || {
+                    let mut part = Module::default();
+                    parse_records(run, &mut part, base).map(|()| part)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for part in parsed {
+        let part = part?;
+        module.funcs.extend(part.funcs);
+        module.globals.extend(part.globals);
+        for (name, words) in part.words {
+            module.words.entry(name).or_default().extend(words);
+        }
+        module.aliases.extend(part.aliases);
+    }
+    Ok(module)
+}
+
+/// Parse `text`'s records into `module`, whose first function is the dump's
+/// `base`-th: `fn` indices in the records count from the dump's first.
+fn parse_records(text: &str, module: &mut Module, base: usize) -> Result<(), String> {
     // fn idx -> (addr name -> (var name, dity)) pending merges.
     let mut dbg_by_fn: BTreeMap<usize, Vec<(String, String, DiTy)>> = BTreeMap::new();
+    let fn_idx = |s: &str| -> Option<usize> { s.parse::<usize>().ok()?.checked_sub(base) };
 
     for (lineno, line) in text.lines().enumerate() {
         if line.is_empty() {
@@ -421,6 +493,7 @@ pub fn parse_dump(dump: &[u8]) -> Result<Module, String> {
                     is_decl: at(4) == "extern",
                     init: unesc(at(5)),
                     thread_local: at(6) == "tls",
+                    order: parse_order(at(7)).map_err(|e| err(&e))?,
                 });
             }
             "fn" => {
@@ -438,10 +511,11 @@ pub fn parse_dump(dump: &[u8]) -> Result<Module, String> {
                     params: Vec::new(),
                     blocks: Vec::new(),
                     locals: Vec::new(),
+                    order: parse_order(at(8)).map_err(|e| err(&e))?,
                 });
             }
             "param" => {
-                let fi: usize = at(1).parse().map_err(|_| err("bad fn idx"))?;
+                let fi = fn_idx(at(1)).ok_or_else(|| err("bad fn idx"))?;
                 module.funcs[fi].params.push(Param {
                     index: at(2).parse().map_err(|_| err("bad arg idx"))?,
                     ty: parse_ty(at(3)).map_err(|e| err(&e))?,
@@ -454,7 +528,7 @@ pub fn parse_dump(dump: &[u8]) -> Result<Module, String> {
                 });
             }
             "block" => {
-                let fi: usize = at(1).parse().map_err(|_| err("bad fn idx"))?;
+                let fi = fn_idx(at(1)).ok_or_else(|| err("bad fn idx"))?;
                 module.funcs[fi].blocks.push(Block {
                     index: at(2).parse().map_err(|_| err("bad block idx"))?,
                     name: unesc(at(3)),
@@ -462,7 +536,7 @@ pub fn parse_dump(dump: &[u8]) -> Result<Module, String> {
                 });
             }
             "insn" => {
-                let fi: usize = at(1).parse().map_err(|_| err("bad fn idx"))?;
+                let fi = fn_idx(at(1)).ok_or_else(|| err("bad fn idx"))?;
                 let bi: usize = at(2).parse().map_err(|_| err("bad block idx"))?;
                 module.funcs[fi].blocks[bi].insns.push(Insn {
                     opcode: unesc(at(3)),
@@ -476,7 +550,7 @@ pub fn parse_dump(dump: &[u8]) -> Result<Module, String> {
                 });
             }
             "local" => {
-                let fi: usize = at(1).parse().map_err(|_| err("bad fn idx"))?;
+                let fi = fn_idx(at(1)).ok_or_else(|| err("bad fn idx"))?;
                 module.funcs[fi].locals.push(Local {
                     name: unesc(at(2)),
                     ty: parse_ty(at(3)).map_err(|e| err(&e))?,
@@ -485,7 +559,7 @@ pub fn parse_dump(dump: &[u8]) -> Result<Module, String> {
                 });
             }
             "dbg" => {
-                let fi: usize = at(1).parse().map_err(|_| err("bad fn idx"))?;
+                let fi = fn_idx(at(1)).ok_or_else(|| err("bad fn idx"))?;
                 dbg_by_fn.entry(fi).or_default().push((
                     unesc(at(2)),
                     unesc(at(3)),
@@ -531,6 +605,5 @@ pub fn parse_dump(dump: &[u8]) -> Result<Module, String> {
             }
         }
     }
-
-    Ok(module)
+    Ok(())
 }
