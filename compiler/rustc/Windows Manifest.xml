@@ -25,4 +25,10 @@ See: https://docs.microsoft.com/en-us/windows/win32/sbscs/application-manifests
             <ws2:longPathAware>true</ws2:longPathAware>
         </asmv3:windowsSettings>
     </asmv3:application>
+    <!-- Use Windows Segment Heap to avoid legacy NT heap lock contention -->
+    <asmv3:application>
+        <asmv3:windowsSettings xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">
+            <heapType>SegmentHeap</heapType>
+        </asmv3:windowsSettings>
+    </asmv3:application>
 </assembly>
