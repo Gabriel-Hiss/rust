@@ -270,10 +270,7 @@ impl TypeBuilder for Types {
         layout::collect_module_composites(module, &mut found);
         for (name, tag, size_bits, members) in found {
             let tname = type_name(&name);
-            if self.cx().structs().iter().any(|s| s.name == tname) {
-                continue;
-            }
-            if self.cx().enums().iter().any(|e| e.type_name() == tname) {
+            if self.cx().has_struct(&tname) || self.cx().has_enum(&tname) {
                 continue;
             }
             // Lower members first (nested named composites register on

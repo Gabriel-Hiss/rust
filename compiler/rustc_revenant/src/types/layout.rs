@@ -12,6 +12,8 @@
 //! and no DI size to honor); everything else pins C layout so field offsets
 //! survive recompilation.
 
+use std::collections::HashSet;
+
 use rustc_ast::ast::{self, DUMMY_NODE_ID};
 use rustc_ast::attr::{AttrIdGenerator, mk_attr_nested_word};
 use rustc_span::{DUMMY_SP, Ident, Symbol, sym};
@@ -68,6 +70,9 @@ pub struct StructItem {
 pub struct LayoutCx {
     structs: Vec<StructItem>,
     enums: Vec<EnumShape>,
+    /// Names in `structs` and `enums`, for constant-time dedup.
+    struct_names: HashSet<String>,
+    enum_names: HashSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -109,7 +114,12 @@ impl EnumShape {
 
 impl LayoutCx {
     pub fn new() -> Self {
-        LayoutCx { structs: Vec::new(), enums: Vec::new() }
+        LayoutCx {
+            structs: Vec::new(),
+            enums: Vec::new(),
+            struct_names: HashSet::new(),
+            enum_names: HashSet::new(),
+        }
     }
 
     pub fn structs(&self) -> &[StructItem] {
@@ -120,14 +130,22 @@ impl LayoutCx {
         &self.enums
     }
 
+    pub fn has_struct(&self, name: &str) -> bool {
+        self.struct_names.contains(name)
+    }
+
+    pub fn has_enum(&self, name: &str) -> bool {
+        self.enum_names.contains(name)
+    }
+
     pub fn structs_push(&mut self, s: StructItem) {
-        if !self.structs.iter().any(|e| e.name == s.name) {
+        if self.struct_names.insert(s.name.clone()) {
             self.structs.push(s);
         }
     }
 
     pub fn enums_push(&mut self, e: EnumShape) {
-        if !self.enums.iter().any(|x| x.type_name() == e.type_name()) {
+        if self.enum_names.insert(e.type_name().to_string()) {
             self.enums.push(e);
         }
     }
@@ -165,7 +183,7 @@ impl LayoutCx {
         }
         let item_name = super::type_name(name);
         // Dedup: the same composite (e.g. from two locals) emits one item.
-        if !self.structs.iter().any(|s| s.name == item_name) {
+        if !self.struct_names.contains(&item_name) {
             let mut idx: Vec<usize> = (0..members.len()).collect();
             idx.sort_by_key(|&i| members[i].offset_bits);
             let fields = idx
@@ -179,6 +197,7 @@ impl LayoutCx {
                     (fname, lowered[i].clone())
                 })
                 .collect();
+            self.struct_names.insert(item_name.clone());
             self.structs.push(StructItem {
                 name: item_name.clone(),
                 fields,
@@ -586,34 +605,39 @@ pub fn bare_ir_ty(ty: &Ty, ir_ty: &dyn Fn(&Ty) -> ast::Ty) -> ast::Ty {
 /// Collect every named composite in a module so the preamble owns them
 /// before function lowering starts.
 pub fn collect_module_composites(module: &Module, out: &mut Vec<(String, u32, u64, Vec<DiMember>)>) {
+    let mut seen = HashSet::new();
     for f in &module.funcs {
-        collect_di(&f.di_sig, out);
+        collect_di(&f.di_sig, out, &mut seen);
         for p in &f.params {
-            collect_di(&p.di_ty, out);
+            collect_di(&p.di_ty, out, &mut seen);
         }
         for l in &f.locals {
-            collect_di(&l.di_ty, out);
+            collect_di(&l.di_ty, out, &mut seen);
         }
     }
 }
 
-fn collect_di(di: &DiTy, out: &mut Vec<(String, u32, u64, Vec<DiMember>)>) {
+fn collect_di<'a>(
+    di: &'a DiTy,
+    out: &mut Vec<(String, u32, u64, Vec<DiMember>)>,
+    seen: &mut HashSet<&'a str>,
+) {
     match di {
         DiTy::Composite { tag, name, size_bits, members } => {
-            if !name.is_empty() && !out.iter().any(|(n, _, _, _)| n == name) {
+            if !name.is_empty() && seen.insert(name.as_str()) {
                 out.push((name.clone(), *tag, *size_bits, members.clone()));
             }
             for m in members {
-                collect_di(&m.ty, out);
+                collect_di(&m.ty, out, seen);
             }
         }
         DiTy::Ptr(to) | DiTy::Typedef { to, .. } | DiTy::Derived { to, .. } => {
-            collect_di(to, out);
+            collect_di(to, out, seen);
         }
-        DiTy::Array { elt, .. } => collect_di(elt, out),
+        DiTy::Array { elt, .. } => collect_di(elt, out, seen),
         DiTy::Subroutine { types } => {
             for t in types {
-                collect_di(t, out);
+                collect_di(t, out, seen);
             }
         }
         DiTy::Basic { .. } | DiTy::None => {}
