@@ -83,6 +83,12 @@ macro do_not_use_safe_print($($t:tt)*) {
 use {do_not_use_print as print, do_not_use_print as println};
 
 mod allocator;
+#[cfg(all(windows, not(feature = "jemalloc")))]
+mod rp_alloc;
+
+#[cfg(all(windows, not(feature = "jemalloc")))]
+#[global_allocator]
+static GLOBAL: rp_alloc::RpMalloc = rp_alloc::RpMalloc;
 pub mod args;
 pub mod pretty;
 #[macro_use]
