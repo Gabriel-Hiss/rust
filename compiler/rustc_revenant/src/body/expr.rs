@@ -1386,7 +1386,15 @@ impl<'a> ExprCx<'a> {
             .iter()
             .enumerate()
             .map(|(k, o)| {
-                let arg = self.operand(o, &ValTy::default());
+                // An integer literal takes its IR width before `as _`: an
+                // unsuffixed literal cast to an inferred type is an `i32`,
+                // and `0x0c0d0e0f08090a0b as _` passed 0x08090a0b (sha2's
+                // byte-swap mask for `_mm_set_epi64x`, every digest wrong).
+                let want = match o {
+                    Operand::Int(_) => arg_tys.get(k).cloned().unwrap_or_default(),
+                    _ => ValTy::default(),
+                };
+                let arg = self.operand(o, &want);
                 if matches!(o, Operand::Label(_)) || raw_args {
                     return arg;
                 }
