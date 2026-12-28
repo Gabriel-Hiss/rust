@@ -445,6 +445,7 @@ fn x86_helper(ident: &str, op: &str) -> String {
         "sha256msg1" => ("sha", "a: u128, b: u128", "u128", "t(_mm_sha256msg1_epu32(t(a), t(b)))".into()),
         "sha256msg2" => ("sha", "a: u128, b: u128", "u128", "t(_mm_sha256msg2_epu32(t(a), t(b)))".into()),
         "sse.rcp.ps" => ("sse", "a: u128", "u128", "t(_mm_rcp_ps(t(a)))".into()),
+        "sse.rsqrt.ss" => ("sse", "a: u128", "u128", "t(_mm_rsqrt_ss(t(a)))".into()),
         "sse42.crc32.32.8" => ("sse4.2", "c: u32, v: u8", "u32", "_mm_crc32_u8(c, v)".into()),
         "sse42.crc32.32.16" => ("sse4.2", "c: u32, v: u16", "u32", "_mm_crc32_u16(c, v)".into()),
         "sse42.crc32.32.32" => ("sse4.2", "c: u32, v: u32", "u32", "_mm_crc32_u32(c, v)".into()),
@@ -458,6 +459,21 @@ fn x86_helper(ident: &str, op: &str) -> String {
              | ((r.ecx as u128) << 64) | ((r.edx as u128) << 96)"
                 .into(),
         ),
+        // `{ iN value, i32 success }` packed: the value in the low bits, the
+        // success flag at bit 64.
+        _ if op.starts_with("rdrand.") || op.starts_with("rdseed.") => {
+            let (inst, bits) = op.split_once('.').unwrap();
+            let feature = if inst == "rdrand" { "rdrand" } else { "rdseed" };
+            (
+                feature,
+                "",
+                "u128",
+                format!(
+                    "let mut v: u{bits} = 0;\n        let ok = _{inst}{bits}_step(&mut v);\n        \
+                     (v as u128) | ((ok as u32 as u128) << 64)"
+                ),
+            )
+        }
         // `int N` (`int3`, `int 0x29` = __fastfail): the same exception the
         // original raises.
         _ if op.starts_with("int.") => {
@@ -485,7 +501,13 @@ fn qualify_arch(body: &str) -> String {
     while k < body.len() {
         let boundary = k == 0 || !(bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_' || bytes[k - 1] == b':');
         let rest = &body[k..];
-        if boundary && (rest.starts_with("_mm_") || rest.starts_with("__cpuid") || rest.starts_with("_xgetbv")) {
+        if boundary
+            && (rest.starts_with("_mm_")
+                || rest.starts_with("__cpuid")
+                || rest.starts_with("_xgetbv")
+                || rest.starts_with("_rdrand")
+                || rest.starts_with("_rdseed"))
+        {
             out.push_str("core::arch::x86_64::");
         } else if boundary && rest.starts_with("t(") {
             out.push_str("core::mem::transmute(");
